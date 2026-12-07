@@ -1,0 +1,22 @@
+{
+  "name": "japanese-asmr-downloader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "人瑞ASMR — 在线音频下载器",
+  "main": "electron/main.js",
+  "author": "lead",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "pack": "node build/pack.js"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.3.6",
+    "electron": "^33.0.0"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "hls.js": "^1.5.17",
+    "undici": "^7.0.0"
+  }
+}

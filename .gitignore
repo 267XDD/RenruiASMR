@@ -1,0 +1,8 @@
+node_modules/
+dist/
+archive/
+vendor/ffmpeg/*.exe
+/docs/Cloudflare问题与修复.md
+.env
+.env.*
+*.log
