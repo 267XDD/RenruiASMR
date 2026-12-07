@@ -2,7 +2,10 @@
 /**
  * 打包成免安装目录（portable）：
  *   node build/pack.js
- * 产物：dist/JapaneseASMR-Downloader-win32-x64/
+ * 产物：dist/RenruiASMR-win32-x64/
+ *
+ * 可用 `node build/pack.js --out 其它目录名` 打到别处，
+ * 方便程序还开着（exe 被占用）时先出包、稍后再替换。
  */
 
 const path = require('path');
@@ -24,6 +27,7 @@ const IGNORE = [
   /^\/node_modules\/\.cache/,
   /^\/README\.md$/,
   /^\/docs($|\/)/,
+  /^\/test($|\/)/,               // 回归测试不进发行包
   /^\/vendor($|\/)/,              // ffmpeg 单独拷到 resources/ffmpeg
   /^\/node_modules\/electron($|\/)/,      // Electron 运行时不进 asar
   /^\/node_modules\/@electron/,

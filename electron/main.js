@@ -14,17 +14,19 @@ const os = require('os');
 const { spawn, execFile } = require('child_process');
 const { pathToFileURL } = require('node:url');
 const { PageFetcher } = require('./page-fetcher');
+const identity = require('./browser-identity');
 
 const APP_NAME = '人瑞ASMR';        // 界面显示名（窗口标题、关于页）
 // 注意：app.setName() 绝对不能传中文！
-// 实测 setName('人瑞ASMR') 会让 Cloudflare 挑战永久卡在「请稍候…」，
-// 推测中文 app name 被写进了客户端特征（窗口类名/UA）而被判定为异常客户端。
-// 纯 ASCII 的 Electron 内部名 + 中文 userData 路径都不受影响。
+// Electron 会把 app name 直接写进 User-Agent，中文会被按 Latin-1 发成乱码，
+// Cloudflare 立刻判定异常客户端 —— 这是第一次「卡在请稍候」的真正原因。
+// 更彻底的做法见 browser-identity.js：所有对外请求都伪装成自洽的 Chrome 身份。
 const APP_ID = 'RenruiASMR';
 const SITE = 'https://japaneseasmr.com';
 const MAIN_PAGE = path.join(__dirname, '..', 'renderer', 'index.html');
 const MAIN_PAGE_URL = pathToFileURL(MAIN_PAGE).href;
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+// 统一浏览器身份。版本号从 Electron 内核推导，升级 Electron 后自动跟随。
+const UA = identity.USER_AGENT;
 
 app.setName(APP_ID);
 if (process.platform === 'win32') app.setAppUserModelId('com.japaneseasmr.downloader');
@@ -125,6 +127,9 @@ async function getSiteSession() {
     siteSession.setPermissionCheckHandler(() => false);
     siteSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     siteSession.on('will-download', (event) => event.preventDefault());
+    // 会话级兜底：即使 CDP 覆盖没生效（例如用户开着 DevTools），
+    // 这个分区发出的所有请求也仍然是 Chrome UA。
+    identity.applySession(siteSession);
   }
 
   const mode = config.proxy || 'auto';
@@ -146,10 +151,12 @@ async function getSiteSession() {
   return siteSession;
 }
 
-// 站点页面抓取器（隐藏窗口 + 页面内 fetch，能过 Cloudflare）
+// 站点页面抓取器（验证窗口 + 页面内 fetch，能过 Cloudflare）
+// 状态变化会广播给界面，设置页的「站点自检」面板据此显示
 const pageFetcher = new PageFetcher({
   getSession: () => getSiteSession(),
-  siteUrl: SITE
+  siteUrl: SITE,
+  onState: (state) => send('site:state', state)
 });
 
 async function getDispatcher() {
@@ -189,7 +196,7 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 async function fetchWithRetry(url, { referer, tries = 4, timeout = 45000, binary = false } = {}) {
   const siteRequest = isSiteUrl(url);
 
-  // 站点页面必须走隐藏窗口内的 fetch：主进程 session.fetch 即使带上
+  // 站点页面必须走验证窗口内的 fetch：主进程 session.fetch 即使带上
   // cf_clearance 也会被 Cloudflare 403（指纹不完整），只有渲染进程能过。
   if (siteRequest && !binary) {
     return pageFetcher.fetchHtml(url, { retries: Math.max(1, tries - 1) });
@@ -204,7 +211,9 @@ async function fetchWithRetry(url, { referer, tries = 4, timeout = 45000, binary
       const headers = {
         'User-Agent': UA,
         'Accept': binary ? '*/*' : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7'
+        'Accept-Language': identity.ACCEPT_LANGUAGE,
+        // Client Hints 从同一份 metadata 推导，和窗口内请求完全一致
+        ...identity.clientHintHeaders()
       };
       if (referer) {
         headers['Referer'] = referer;
@@ -1160,7 +1169,7 @@ ipcMain.handle('config:set', async (_e, patch) => {
   }
   if (patch.proxy !== undefined || patch.ffmpegPath !== undefined) resetDispatcher();
   if (patch.proxy !== undefined && patch.proxy !== before.proxy) {
-    // 代理变了，隐藏窗口要换出口：丢掉它，下次抓取时重新过验证
+    // 代理变了，验证窗口要换出口：丢掉它，下次抓取时重新过验证
     pageFetcher.invalidate();
   }
   if (patch.ffmpegPath !== undefined) ffmpegInfo = null;
@@ -1559,7 +1568,7 @@ ipcMain.handle('shell:openDir', async (_e, dir) => {
 // ---------- 窗口 ----------
 
 /**
- * 网站验证：现在由 PageFetcher 在隐藏窗口里自动完成，不再弹窗让用户手动点。
+ * 网站验证：由 PageFetcher 在验证窗口里自动完成，不再弹窗让用户手动点。
  * （旧方案会无限循环：验证窗打开站点 → 站点又要验证 → 再弹验证窗）
  * 保留这个 IPC 只是为了让界面上的旧按钮仍然可用。
  */
@@ -1569,11 +1578,38 @@ ipcMain.handle('site:verify', async (event, url = SITE + '/') => {
   }
   if (!isSiteUrl(url)) throw new Error('网站验证地址无效');
   try {
-    await pageFetcher.ensureVerified(true);
+    const ok = await pageFetcher.ensureVerified(true);
+    if (ok === false) throw new Error('验证已被取消，请重试');
     return true;
   } catch (e) {
     throw new Error(`网站验证失败：${e.message}`);
   }
+});
+
+/** 设置页「站点自检」：一次性报告身份、代理、挑战、cookie 全链路状态 */
+ipcMain.handle('site:diagnose', async (event) => {
+  if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
+    throw new Error('请从软件主窗口执行站点自检');
+  }
+  return pageFetcher.diagnose();
+});
+
+/** 设置页轮询状态用（比推送简单，且能拿到完整快照） */
+ipcMain.handle('site:status', () => pageFetcher.status());
+
+/** 清掉站点会话（换代理/换节点后让 cookie 和连接彻底重来） */
+ipcMain.handle('site:reset', async (event) => {
+  if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
+    throw new Error('请从软件主窗口重置站点会话');
+  }
+  pageFetcher.invalidate();
+  try { await getSiteSession(); } catch { /* ignore */ }
+  if (siteSession) {
+    try { await siteSession.clearStorageData({ storages: ['cookies', 'cachestorage'] }); } catch { /* ignore */ }
+    try { await siteSession.closeAllConnections(); } catch { /* ignore */ }
+  }
+  pageFetcher.invalidate();
+  return pageFetcher.status();
 });
 
 ipcMain.handle('app:waitForWindow', (event) => {
@@ -1625,7 +1661,16 @@ function createWindow() {
     if (!mainWindow.isVisible()) showTimer = setTimeout(showMainWindow, 300);
   });
   mainWindow.setMenuBarVisibility(false);
+  identity.applyDefaultSession(session.defaultSession);
   mainWindow.loadFile(MAIN_PAGE);
+
+  // 主窗口加载完本地页面后：
+  //   1) 借它读一次原生 Client Hints（不能自己开探测窗口，见 browser-identity.js）；
+  //   2) 把主窗口本身也伪装成 Chrome —— 站点在 <img>/<audio> 请求里能看到它。
+  mainWindow.webContents.once('did-finish-load', () => {
+    identity.applyWebContentsSafe(mainWindow.webContents);
+    identity.init(mainWindow.webContents);
+  });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
@@ -1656,6 +1701,9 @@ app.whenReady().then(async () => {
   loadConfig();
 
   createWindow();
+  // 主窗口加载完本地页面后再探测原生 Client Hints。
+  // 注意：不能在这里 await identity.init() —— 那时还没有任何窗口，
+  // 探测需要借用一个已加载的 webContents（见 browser-identity.js 注释）。
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 

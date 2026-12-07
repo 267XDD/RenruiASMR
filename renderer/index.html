@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -252,6 +252,16 @@
             <div class="path-row">
               <input id="setProxy" type="text" placeholder="自定义代理，如 http://127.0.0.1:7890">
               <button class="btn ghost" id="btnApplyProxy">应用</button>
+            </div>
+          </section>
+
+          <section class="card site-card">
+            <h3>站点连接 <span class="site-state" id="siteState">未检测</span></h3>
+            <p class="muted" id="siteStateText">Cloudflare 验证由软件自动完成。遇到「请稍候…」或加载失败时，先点下面的「站点自检」。</p>
+            <div class="site-detail" id="siteDetail" hidden></div>
+            <div class="site-actions">
+              <button class="btn primary" id="btnSiteDiagnose">站点自检</button>
+              <button class="btn ghost" id="btnSiteReset">清除验证缓存</button>
             </div>
           </section>
 

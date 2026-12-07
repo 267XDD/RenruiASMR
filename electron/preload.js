@@ -20,6 +20,14 @@ contextBridge.exposeInMainWorld('api', {
   cvInfo: (slug) => invoke('site:cvInfo', slug),
   browse: (params) => invoke('site:browse', params),
   verifySite: (url) => invoke('site:verify', url),
+  diagnoseSite: () => invoke('site:diagnose'),
+  siteStatus: () => invoke('site:status'),
+  resetSite: () => invoke('site:reset'),
+  onSiteState: (cb) => {
+    const h = (_e, state) => cb(state);
+    ipcRenderer.on('site:state', h);
+    return () => ipcRenderer.removeListener('site:state', h);
+  },
   enrichCardActors: (cards) => invoke('site:enrichCardActors', cards),
   post: (url) => invoke('site:post', url),
   image: (url, referer) => invoke('net:image', url, referer),

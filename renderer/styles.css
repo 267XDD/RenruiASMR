@@ -786,6 +786,54 @@ button svg { flex: none; }
 
 .about-meta { font-size: 11px; color: var(--text-3); display: grid; gap: 2px; }
 
+/* ---------------- 站点连接（Cloudflare 自检） ---------------- */
+
+.site-card h3 { display: flex; align-items: center; gap: 8px; }
+.site-state {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .3px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--panel-2);
+  color: var(--text-3);
+}
+.site-state[data-state="ready"] { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.site-state[data-state="verifying"] { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.site-state[data-state="blocked"],
+.site-state[data-state="error"] { color: var(--err); background: color-mix(in srgb, var(--err) 14%, transparent); }
+
+.site-detail {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+  background: var(--surface-inset);
+  border-radius: 9px;
+  padding: 9px 11px;
+  display: grid;
+  gap: 3px;
+  max-height: 210px;
+  overflow-y: auto;
+  user-select: text;
+  font-variant-numeric: tabular-nums;
+}
+/* 每行「标签 值」用两列对齐，避免 CookieaiBLOCKS / UAMozilla 这种粘连 */
+.site-detail > div {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+}
+.site-detail > div.site-detail-full { grid-template-columns: minmax(0, 1fr); }
+.site-detail .k { color: var(--text-3); white-space: nowrap; }
+.site-detail .ok { color: var(--ok); }
+.site-detail .err { color: var(--err); }
+.site-detail .warn { color: var(--warn); }
+.site-detail code { font-family: ui-monospace, Consolas, monospace; font-size: 11px; word-break: break-all; }
+
+.site-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.site-actions .btn { height: 32px; font-size: 12px; }
+
 /* ---------------- 弹窗 ---------------- */
 
 .modal { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; padding: 30px; background: transparent; color: inherit; }

@@ -1,8 +1,25 @@
 node_modules/
 dist/
+dist_*/
 archive/
+_stage/
 vendor/ffmpeg/*.exe
-/docs/Cloudflare问题与修复.md
 .env
 .env.*
 *.log
+
+# 打包产物
+/RenruiASMR-*.zip
+/*.zip
+
+# 内部排查笔记（含站点风控细节，不公开）
+/docs/Cloudflare*.md
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Electron 调试缓存
+chrome_debug.log

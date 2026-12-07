@@ -49,6 +49,107 @@ async function verifySite(retry, url) {
   }
 }
 
+/* ---------------- 站点自检（Cloudflare 诊断） ---------------- */
+
+const SITE_STATE_TEXT = {
+  idle: '未检测',
+  verifying: '验证中',
+  ready: '正常',
+  blocked: '地区受限',
+  error: '异常'
+};
+
+function fmtDuration(sec) {
+  if (!sec || sec <= 0) return '已过期';
+  if (sec < 90) return `${sec} 秒`;
+  if (sec < 5400) return `${Math.round(sec / 60)} 分钟`;
+  return `${(sec / 3600).toFixed(1)} 小时`;
+}
+
+function renderSiteState(status) {
+  const badge = $('#siteState');
+  if (!badge || !status) return;
+  const state = status.state || 'idle';
+  badge.textContent = SITE_STATE_TEXT[state] || state;
+  badge.dataset.state = state;
+  const hint = $('#siteStateText');
+  if (hint) {
+    hint.textContent = status.detail
+      || (state === 'ready' ? 'Cloudflare 验证已通过，正在共用同一个窗口抓取站点页面。'
+        : state === 'verifying' ? '正在通过 Cloudflare 验证，必要时会短暂弹出验证窗口并自动关闭。'
+          : 'Cloudflare 验证由软件自动完成。遇到「请稍候…」或加载失败时，先点下面的「站点自检」。');
+  }
+}
+
+function renderSiteReport(report) {
+  renderSiteState({
+    state: report.ok ? 'ready' : report.regionBlocked ? 'blocked' : report.challenged ? 'verifying' : 'error',
+    detail: report.error || ''
+  });
+  const box = $('#siteDetail');
+  if (!box) return;
+  const sec = report.security || {};
+  const badge = (label, value, cls = '') => `<div><span class="k">${esc(label)}</span><span class="${cls}">${esc(value)}</span></div>`;
+  box.innerHTML = [
+    badge('结果', report.ok ? '通过' : (report.error || '失败'), report.ok ? 'ok' : 'err'),
+    badge('耗时', `${report.latencyMs} ms`),
+    badge('首页状态', report.status ? `HTTP ${report.status}` : '未取到'),
+    badge('Cookie', report.cookies?.length ? report.cookies.join(', ') : '（空）'),
+    badge('cf_clearance', report.clearanceExpiresIn ? `剩余 ${fmtDuration(report.clearanceExpiresIn)}` : '无'),
+    badge('UA', report.userAgent || ''),
+    badge('Client Hints', sec.metadataSource === 'native' ? '真实平台值 + Chrome 品牌' : '兜底值'),
+    sec.lastError ? badge('身份警告', sec.lastError, 'warn') : '',
+    '<div class="site-detail-full k" style="margin-top:5px">过程</div>',
+    ...(report.steps || []).map((s) => `<div class="site-detail-full">· <span class="k">${esc(s.name)}</span> ${esc(s.detail)}</div>`)
+  ].join('');
+  box.hidden = false;
+}
+
+let siteDiagBusy = false;
+
+async function runSiteDiagnose() {
+  if (siteDiagBusy) return;
+  siteDiagBusy = true;
+  const btn = $('#btnSiteDiagnose');
+  const box = $('#siteDetail');
+  const old = btn?.textContent;
+  if (btn) { btn.disabled = true; btn.textContent = '自检中…'; }
+  renderSiteState({ state: 'verifying', detail: '正在验证并抓取首页，交互式挑战时最多需要 2 分钟…' });
+  try {
+    const report = await window.api.diagnoseSite();
+    renderSiteReport(report);
+    if (report.ok) toast('站点连接正常', `验证 + 首页 ${report.latencyMs}ms`, 'ok');
+    else toast('站点自检发现问题', report.error, 'err');
+  } catch (error) {
+    renderSiteState({ state: 'error', detail: errorMessage(error) });
+    toast('站点自检失败', errorMessage(error), 'err');
+  } finally {
+    siteDiagBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = old || '站点自检'; }
+    if (box && !box.children.length) box.hidden = true;
+  }
+}
+
+async function refreshSiteStatus() {
+  try { renderSiteState(await window.api.siteStatus()); } catch { /* 老版本主进程没这个接口时忽略 */ }
+}
+
+async function resetSite() {
+  const btn = $('#btnSiteReset');
+  if (btn) btn.disabled = true;
+  try {
+    await window.api.resetSite();
+    const box = $('#siteDetail');
+    if (box) { box.hidden = true; box.innerHTML = ''; }
+    renderSiteState({ state: 'idle', detail: '已清除站点验证缓存与 Cookie，下次抓取会重新过验证。' });
+    toast('已清除验证缓存', '下次打开站点会重新验证一次', 'ok');
+  } catch (error) {
+    toast('清除缓存失败', errorMessage(error), 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function containsKana(text) {
   return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text || '');
 }
@@ -203,7 +304,10 @@ function setView(name) {
     renderTasks();
     if (downloadTab === 'history') void loadDownloadHistory();
   }
-  if (name === 'settings') fillSettings();
+  if (name === 'settings') {
+    fillSettings();
+    void refreshSiteStatus();
+  }
   if (name === 'cv' && !state.cvLoaded) loadCvList();
   if (name === 'tags' && !state.tagsLoaded) loadTags();
   // 首页更新也会填充分类。单独打开分类页时允许主动补载。
@@ -1386,6 +1490,8 @@ async function fillSettings() {
 }
 
 function bindSettings() {
+  $('#btnSiteDiagnose').onclick = runSiteDiagnose;
+  $('#btnSiteReset').onclick = resetSite;
   $('#btnPickDir').onclick = async () => {
     const dir = await window.api.pickDir();
     if (dir) {
@@ -1694,6 +1800,14 @@ async function boot() {
       if (state.view === 'library') void loadLibrary();
     }
     else if (t.status === 'error') toast('下载失败', t.error || '', 'err');
+  });
+  window.api.onSiteState((status) => {
+    renderSiteState(status);
+    // 验证一旦开始/成功，设置页的详情面板就该跟着更新
+    if (state.view === 'settings' && status?.state === 'ready') {
+      const box = $('#siteDetail');
+      if (box && !box.hidden) box.hidden = false;
+    }
   });
   window.api.onConfigChanged((c) => {
     const dirChanged = c.downloadDir !== state.config.downloadDir;
