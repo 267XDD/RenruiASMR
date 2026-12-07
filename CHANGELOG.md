@@ -3,59 +3,113 @@
 本项目的所有重要变更都记录在这里。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.1] - 2026-12-08
+
+**修复「无限验证 / 无限刷新」不能通过 Cloudflare 的问题。**
+
+这次推翻了 v1.1.0 的核心判断。v1.1.0 认为是「客户端特征暴露了 Electron」，
+于是加了一层 UA 伪装 —— **实测证明伪装让情况变得更糟**。
+
+### 根因
+
+**Chromium 内核太旧。** v1.1.0 用的 Electron 33 内核是 Chromium 130（2024-10），
+Cloudflare 已把它列为过期内核，持续施加交互式挑战，永远不放行。
+
+实测对照（同一出口 IP、同一代理、同一台机器）：
+
+| 配置 | 通过率 | 拿到 `cf_clearance` |
+| --- | --- | --- |
+| 真实 Edge 158 | 2/2 | ✅ |
+| Electron 33 原生身份 | 2~3/8（8~42s） | ❌ |
+| Electron 33 + CDP 伪装成 Chrome | **0/6** | ❌ |
+| **Electron 45（Chromium 156）** | **6/6（6~8s）** | ✅ |
+
+### 为什么伪装有害
+
+用 `webFrameMain` 直接向 Turnstile 的跨域 iframe 取身份，拿到铁证：
+
+```text
+主框架（被 CDP 覆盖）  : Chrome/130.0.0.0     brands: Google Chrome/130
+Turnstile 跨域 iframe  : Chrome/130.0.6723.191 Electron/33.4.11
+                         brands: Not?A_Brand/99 Chromium/130   ← 没被覆盖
+```
+
+`Emulation.setUserAgentOverride` **只作用于当前 target，不传播到 OOPIF（跨域 iframe）**。
+而 Turnstile 恰好跑在 `challenges.cloudflare.com` 的 iframe 里。
+于是 Cloudflare 看到「主框架说自己是 Chrome、iframe 说自己是 Electron」——
+自相矛盾，比老实承认是 Electron 可疑得多。
+
+### 变更
+
+- **升级 Electron：33.4.11 → 45.6.1（Chromium 130 → 156）**
+  这是本次修复的核心。
+- **移除全部 UA / Client Hints 伪装。**
+  `browser-identity.js` 保留但只提供常量与自检信息，所有覆盖函数改为空操作，
+  并在文件头写明为什么不能再加回来。
+- **验证窗口改为创建时就可见（`show: true`）。**
+  v1.1.0 的「先隐藏 25 秒、失败再显示」策略下，挑战脚本已经以「不可见」状态初始化，
+  中途显示也救不回来。
+- **移除「卡住 20 秒自动重新导航」。**
+  挑战脚本自己会做 2~3 次内部重定向，外部 reload 只会打断它
+  （控制台反复报 `Cannot find Widget cf-chl-widget-xxx` 就是这个原因）。
+- **移除「验证失败后换窗口再试一轮」。**
+  重复挑战只会让 Cloudflare 对该出口的印象更差。
+- 站点自检改为报告**内核版本**，并在内核过旧时直接给出「请升级 Electron」的结论。
+- `app.setName()` 仍然必须 ASCII（中文会被写进 UA 发成乱码），这部分结论不变。
+
+### 测试
+
+回归测试从 25 项增加到 **28 项**，新增：
+- Chromium 内核版本检查（< 140 直接判定过旧）
+- UA 伪装必须处于关闭状态
+- 验证窗口必须被真正显示过（而非隐藏启动）
+- 挑战期间只导航一次（锁住「不主动刷新」的回归）
+
+`npm test` → 28/28 通过。
+
+---
+
 ## [1.1.0] - 2026-12-08
 
-这是一次**针对 Cloudflare 认证问题的根治性更新**。前两次修复都只治标，这次从客户端指纹层面解决，
-并让软件自己具备诊断能力 —— 以后再遇到验证问题，不需要改代码。
+> ⚠️ **本版本的根因判断有误，已在 1.1.1 中推翻。**
+> 它认为「伪装成 Chrome」能解决问题，实测反而让通过率从 2~3/8 降到 0/6。
+> 保留下来的有价值部分：站点自检面板、刷新/取消逻辑、451 与网络错误分类。
+
+这是一次针对 Cloudflare 认证问题的更新，并让软件自己具备诊断能力。
 
 ### 新增
 
-- **统一浏览器身份**（`electron/browser-identity.js`）
-  把 `User-Agent`、`navigator.userAgent`、`navigator.userAgentData`、`sec-ch-ua` 四层特征
-  统一成一套自洽的 Chrome 身份，版本号从 Electron 内核自动推导。
 - **站点自检**（设置 → 站点连接）
   一键报告状态码、挑战类型、Cookie 列表、`cf_clearance` 剩余时间、当前 UA、代理出口。
   每种失败都有可执行的中文提示，不再是一句笼统的「验证失败」。
 - **清除验证缓存**按钮
   一键丢弃 Cookie 与连接，换代理节点后不用重启软件。
 - **回归测试**（`test/`）
-  用本地 mock 站点模拟 Cloudflare 的各种响应，25 项断言覆盖挑战、封锁、404、网络中断、取消验证等路径。
+  用本地 mock 站点模拟 Cloudflare 的各种响应，不依赖真实站点。
 
 ### 修复
 
-- **中文 app name 导致永久卡「请稍候…」的真正原因**
-  不是 Cloudflare「讨厌中文」，而是 Electron 把 app name 写进 UA，
-  中文被按 Latin-1 编码发出变成乱码（`äººçASMR/33.4.11`）。
-  真实浏览器永远不会发出这种 UA —— 这是确定性硬信号。
-  现在所有出口都使用统一的 Chrome UA。
-- **只改 UA 不改 Client Hints，反而更像伪装**
-  实测 `session.setUserAgent()` 只能改 UA 字符串，`userAgentData.brands` 里仍是 `Chromium`、没有 `Google Chrome`。
-  现在通过 CDP `Emulation.setUserAgentOverride` 同步改写，保证三层一致。
-- **隐藏窗口过不了 Turnstile**
-  改为分级打扰：先隐藏跑 25 秒走自动挑战，只有识别出 Turnstile 或超时才显示窗口并抢焦点；
-  验证通过后自动最小化。
-- **451 地区封锁被误当成验证失败**
-  现在明确区分：451 立即失败并提示换节点（不重试、不浪费两分钟），
-  网络中断 4 秒内快速失败。
-- **验证中途点「清除验证缓存」会留下「验证超时」的假错误**
-  新增验证代次（epoch）机制，取消后正在跑的验证会安静退出，不覆盖状态。
-- **主窗口的图片/试听请求也带着 Electron UA**
-  主窗口的 `session` 与 `webContents` 同样套用统一身份。
+- **中文 app name 导致永久卡「请稍候…」**
+  Electron 把 app name 写进 UA，中文被按 Latin-1 编码发出变成乱码
+  （`äººçASMR/33.4.11`）。真实浏览器永远不会发出这种 UA。
+  现在 `app.setName()` 只用 ASCII。
+- **隐藏窗口过不了挑战** → 改为可见窗口。
+- **451 地区封锁被误当成验证失败** → 现在立即失败并提示换节点，不重试。
+- **网络中断要等满两分钟** → 4 秒内快速失败。
+- **验证中途点「清除验证缓存」会留下「验证超时」假错误** → 新增验证代次机制。
 
 ### 变更
 
 - 设置页新增「站点连接」卡片，`docs/settings.png` 同步更新。
 - 打包脚本排除 `test/` 目录，发行包体积略减。
-- `package.json`：包名改为 `renrui-asmr`，版本 `1.1.0`，补充 `repository` / `homepage` / `test` 脚本。
+- `package.json`：包名改为 `renrui-asmr`，补充 `repository` / `homepage` / `test` 脚本。
 - README 重写：补充站点自检用法、Cloudflare 常见问题排查、致谢。
 - 补上 `LICENSE`（MIT）。
 
 ### 已知问题
 
 - 打包版内置的 ffmpeg 首次运行需要解压（约 32MB → 87MB），会有几秒延迟，属正常。
-- 若用户开着 DevTools，CDP 身份覆盖会挂载失败（同一 target 只能挂一个调试器），
-  此时 UA 头仍由 session 兜底为 Chrome，只是 Client Hints 退回 Chromium 原样。
-  自检面板的「身份警告」会提示这一点。
+- 本版本引入的 UA 伪装**有害**，已在 1.1.1 移除 —— 从 1.1.1 升级可解决问题。
 
 ---
 

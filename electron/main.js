@@ -20,7 +20,11 @@ const APP_NAME = '人瑞ASMR';        // 界面显示名（窗口标题、关于
 // 注意：app.setName() 绝对不能传中文！
 // Electron 会把 app name 直接写进 User-Agent，中文会被按 Latin-1 发成乱码，
 // Cloudflare 立刻判定异常客户端 —— 这是第一次「卡在请稍候」的真正原因。
-// 更彻底的做法见 browser-identity.js：所有对外请求都伪装成自洽的 Chrome 身份。
+//
+// ⚠️ 但也不要试图把 UA「伪装成 Chrome」：v1.1.0 试过，实测 0/6 通过（不伪装是 2~3/8）。
+//    CDP 的 UA 覆盖不会传播到 Turnstile 的跨域 iframe，
+//    主框架=Chrome / iframe=Electron 的矛盾比老实承认更可疑。
+//    真正的解法是升级内核（Electron 33 → 45），详见 browser-identity.js。
 const APP_ID = 'RenruiASMR';
 const SITE = 'https://japaneseasmr.com';
 const MAIN_PAGE = path.join(__dirname, '..', 'renderer', 'index.html');
@@ -127,9 +131,8 @@ async function getSiteSession() {
     siteSession.setPermissionCheckHandler(() => false);
     siteSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     siteSession.on('will-download', (event) => event.preventDefault());
-    // 会话级兜底：即使 CDP 覆盖没生效（例如用户开着 DevTools），
-    // 这个分区发出的所有请求也仍然是 Chrome UA。
-    identity.applySession(siteSession);
+    // ⚠️ 不要在这里 setUserAgent 伪装成 Chrome —— 实测会导致 Cloudflare 无限挑战。
+    //    详见 browser-identity.js 顶部说明。
   }
 
   const mode = config.proxy || 'auto';
@@ -1661,16 +1664,10 @@ function createWindow() {
     if (!mainWindow.isVisible()) showTimer = setTimeout(showMainWindow, 300);
   });
   mainWindow.setMenuBarVisibility(false);
-  identity.applyDefaultSession(session.defaultSession);
   mainWindow.loadFile(MAIN_PAGE);
 
-  // 主窗口加载完本地页面后：
-  //   1) 借它读一次原生 Client Hints（不能自己开探测窗口，见 browser-identity.js）；
-  //   2) 把主窗口本身也伪装成 Chrome —— 站点在 <img>/<audio> 请求里能看到它。
-  mainWindow.webContents.once('did-finish-load', () => {
-    identity.applyWebContentsSafe(mainWindow.webContents);
-    identity.init(mainWindow.webContents);
-  });
+  // ⚠️ 不要给主窗口 / 默认 session 套 UA 伪装 —— 实测会导致 Cloudflare 无限挑战。
+  //    主窗口只加载本地页面，原生身份没有任何问题。详见 browser-identity.js。
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
@@ -1700,10 +1697,13 @@ function createWindow() {
 app.whenReady().then(async () => {
   loadConfig();
 
+  // 内核过旧时给出明确警告（Cloudflare 会持续挑战 Chromium 130 这类老内核）
+  const sec = identity.diagnostics();
+  if (sec.kernelOutdated) {
+    console.warn(`[warn] Chromium 内核过旧（${sec.chrome}），Cloudflare 可能持续要求验证。建议升级 Electron。`);
+  }
+
   createWindow();
-  // 主窗口加载完本地页面后再探测原生 Client Hints。
-  // 注意：不能在这里 await identity.init() —— 那时还没有任何窗口，
-  // 探测需要借用一个已加载的 webContents（见 browser-identity.js 注释）。
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 

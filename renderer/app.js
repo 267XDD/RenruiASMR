@@ -96,9 +96,9 @@ function renderSiteReport(report) {
     badge('首页状态', report.status ? `HTTP ${report.status}` : '未取到'),
     badge('Cookie', report.cookies?.length ? report.cookies.join(', ') : '（空）'),
     badge('cf_clearance', report.clearanceExpiresIn ? `剩余 ${fmtDuration(report.clearanceExpiresIn)}` : '无'),
-    badge('UA', report.userAgent || ''),
-    badge('Client Hints', sec.metadataSource === 'native' ? '真实平台值 + Chrome 品牌' : '兜底值'),
-    sec.lastError ? badge('身份警告', sec.lastError, 'warn') : '',
+    badge('内核', sec.chrome ? `Chromium ${sec.chrome}` : '未知', sec.kernelOutdated ? 'err' : ''),
+    sec.kernelOutdated ? badge('警告', '内核过旧，Cloudflare 会持续挑战，请升级 Electron', 'err') : '',
+    sec.lastError ? badge('错误', sec.lastError, 'warn') : '',
     '<div class="site-detail-full k" style="margin-top:5px">过程</div>',
     ...(report.steps || []).map((s) => `<div class="site-detail-full">· <span class="k">${esc(s.name)}</span> ${esc(s.detail)}</div>`)
   ].join('');

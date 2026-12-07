@@ -4,22 +4,28 @@
  * 站点页面抓取器（Cloudflare 兼容层）
  * ==================================
  *
- * 为什么要有这一层？三次故障复盘（docs/Cloudflare一劳永逸方案.md）：
+ * 为什么要有这一层？四次故障复盘（详见 docs/Cloudflare两次问题与修复.md）：
  *   1. 主进程 `session.fetch` 即使带上 cf_clearance 也 403 —— 它不走渲染进程的
- *      TLS/HTTP2 指纹，Cloudflare 一眼认出来。
- *   2. 隐藏窗口过不了 Turnstile —— 交互式挑战要 document.hasFocus() === true。
- *   3. 客户端特征里出现 Electron / 应用名 —— 见 browser-identity.js。
+ *      TLS/HTTP2 指纹，Cloudflare 一眼认出来。**这一条至今成立。**
+ *   2. 隐藏窗口过不了挑战 —— 挑战脚本要 document.hasFocus() === true。
+ *   3. （v1.1.0 的错误结论）以为「伪装成 Chrome」能加分。实测**有害**：
+ *      CDP 覆盖不传播到 Turnstile 的跨域 iframe，主框架=Chrome / iframe=Electron
+ *      的自相矛盾让挑战永不通过（0/6）。伪装已全部移除，见 browser-identity.js。
+ *   4. 真正的根因是 **Chromium 内核过旧**（v1.1.0 用的是 Chromium 130，2024-10）。
+ *      升级到 Electron 45（Chromium 156）后，不做任何伪装即可 6/6 通过。
  *
- * 所以所有「站点 HTML」都必须在**一个窗口**里、用**页面自己的 fetch** 去取；
- * 而窗口的浏览器身份由 browser-identity 统一伪装成 Chrome。
+ * 所以：所有「站点 HTML」都在**一个可见窗口**里、用**页面自己的 fetch** 取，
+ * 窗口身份保持原生 Electron（只要求 app name 是 ASCII）。
  *
- * 本文件的设计目标是「以后站点再变也不用改代码」：
+ * 设计原则
+ * --------
  *   · 挑战识别覆盖多种形态：403+cf-mitigated、200+挑战页 HTML、Turnstile iframe、
  *     451 地区封锁、5xx —— 分别给出可执行的报错，而不是一句「验证失败」。
- *   · 窗口自适应：先静默（隐藏）跑 25 秒，能自动过就不打扰用户；
- *     一旦发现 Turnstile 或超时，立刻显示并抢焦点。
+ *   · **绝不中途重新导航。** 挑战脚本自己会做 2~3 次内部重定向，外部 reload
+ *     只会打断它。v1.1.0 的「卡住 20 秒就刷新」已移除。
+ *   · **绝不在挑战中途改变窗口可见性。** 必须从一开始就 show: true。
  *   · Cookie 到期前主动续期，避免下载到一半突然 403。
- *   · `diagnose()` 一步产出完整诊断（状态码、挑战类型、cookie 剩余时间、UA），
+ *   · `diagnose()` 一步产出完整诊断（状态码、挑战类型、cookie 剩余时间、内核版本），
  *     界面上的「站点自检」按钮就是它。
  */
 
@@ -50,14 +56,12 @@ class PageFetcher {
    * @param {string} opts.siteUrl  例：https://japaneseasmr.com
    * @param {(state: object) => void} [opts.onState]
    * @param {number} [opts.verifyTimeout] 单轮验证最长等待（毫秒）
-   * @param {number} [opts.silentWindow]  隐藏窗口静默尝试时长（毫秒），超时才弹窗
    */
-  constructor({ getSession, siteUrl, onState, verifyTimeout = 120000, silentWindow = 25000 }) {
+  constructor({ getSession, siteUrl, onState, verifyTimeout = 120000 }) {
     this.getSession = getSession;
     this.siteUrl = siteUrl;
     this.onState = onState || (() => {});
     this.verifyTimeout = verifyTimeout;
-    this.silentWindow = silentWindow;
 
     this.win = null;
     this.ses = null;
@@ -131,8 +135,11 @@ class PageFetcher {
     this.cookieCache.at = 0;
 
     const win = new BrowserWindow({
-      // 先隐藏：能自动过挑战就完全不打扰用户；过不去再显示（见 _loadAndWait）
-      show: false,
+      // ⚠️ 必须直接可见！
+      // 实测：隐藏窗口过不了 Cloudflare 挑战；即使中途 show()，
+      // 挑战脚本已经以「不可见」状态初始化，依然通不过。
+      // 窗口会被缩到屏幕角落、不占任务栏，尽量不打扰用户。
+      show: true,
       skipTaskbar: true,
       focusable: true,
       width: 1000,
@@ -151,15 +158,12 @@ class PageFetcher {
     });
     win.webContents.setBackgroundThrottling(false);
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    try { win.focus(); } catch { /* ignore */ }
 
-    // 关键：把窗口的 UA / Client Hints / navigator 全部伪装成 Chrome。
-    // applyWebContentsSafe 会先导航 about:blank 再挂 CDP —— 对刚创建的窗口
-    // 直接 attach 会让 Electron 33 的渲染进程崩溃（实测）。
-    identity.applySession(ses);
-    await identity.applyWebContentsSafe(win.webContents);
-
-    // 借这个已加载的窗口补一次原生 Client Hints（主窗口可能还没就绪）
-    await identity.init(win.webContents);
+    // ⚠️ 这里**不要**再调用 identity.applyWebContents / applySession 做伪装。
+    // 实测：CDP 的 UA 覆盖不会传播到 Turnstile 的跨域 iframe，
+    // 主框架=Chrome / iframe=Electron 的矛盾会让挑战永不通过（0/6）。
+    // 详见 browser-identity.js 文件头的说明。
 
     win.on('closed', () => {
       if (this.win === win) {
@@ -238,36 +242,28 @@ class PageFetcher {
   /**
    * 加载站点并等待「真页面」。返回 { ok } / { blocked } / { timeout, last }。
    *
-   * 分级打扰策略（重要：Cloudflare 会检测窗口可见性/焦点）：
-   *   · 先隐藏窗口跑 silent 毫秒 —— 自动挑战大多能在后台过，用户完全无感；
-   *   · 一旦识别出 Turnstile，或静默期结束仍未过，就显示窗口并抢焦点；
-   *   · 整个过程最多 total 毫秒。
+   * ⚠️ **全程只导航一次，绝不中途重新加载。**
+   * 实测：Cloudflare 的挑战脚本自己会做 2~3 次内部重定向（`did-start-navigation`
+   * 能看到 3 次主框架导航），每多一次外部 reload 都是在打断它。
+   * v1.1.0 的「卡住 20 秒就重新导航」逻辑被怀疑加剧了无限循环，已移除。
+   *
+   * 窗口必须从一开始就可见（见 _ensureWindow 的注释）。
    */
-  async _loadAndWait(win, { total = 120000, silent = 25000, step = 400, reloadAfter = 20000 } = {}) {
+  async _loadAndWait(win, { total = 120000, step = 400 } = {}) {
     const started = Date.now();
-    let shown = false;
     let last = null;
-    let challengeSeenAt = 0;
-    let reloads = 0;
-    let navigations = 0;
+    let challengeSeen = false;
 
     // key: 挑战页的导航会被中断（ERR_ABORTED / ERR_FAILED），这是正常的。
     //      但代理挂了 / DNS 不通也会让 loadURL 抛错，那种要尽快报出来，
     //      不能让用户干等两分钟。下面按错误码区分。
     const HARD_NET_ERROR = /ERR_(EMPTY_RESPONSE|CONNECTION_REFUSED|CONNECTION_RESET|CONNECTION_TIMED_OUT|NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|SSL|CERT)/i;
     let loadError = '';
-
-    const navigate = async () => {
-      navigations++;
-      loadError = '';
-      try {
-        await win.loadURL(this.siteUrl + '/');
-      } catch (e) {
-        loadError = String((e && e.code) || (e && e.message) || e);
-      }
-    };
-
-    await navigate();
+    try {
+      await win.loadURL(this.siteUrl + '/');
+    } catch (e) {
+      loadError = String((e && e.code) || (e && e.message) || e);
+    }
 
     while (Date.now() - started < total) {
       if (!win || win.isDestroyed()) return { timeout: true, last };
@@ -276,45 +272,26 @@ class PageFetcher {
       if (snap) {
         last = snap;
         if (snap.legal) return { blocked: true, last: snap, reason: 'legal' };
-        if (snap.real) return { ok: true, last: snap, navigations };
+        if (snap.real) return { ok: true, last: snap };
 
         if (snap.challenge || snap.turnstile) {
-          if (!challengeSeenAt) {
-            challengeSeenAt = Date.now();
-            this.stats.challenges++;     // 每轮验证只记一次，重试不重复计数
+          if (!challengeSeen) {
+            challengeSeen = true;
+            this.stats.challenges++;
           }
-          // 交互式挑战：隐藏窗口永远过不去，必须显示 + 焦点
-          if (!shown) {
-            this._showForChallenge(win);
-            shown = true;
-          }
+          // 挑战进行中：保持窗口前台有焦点，但不做任何导航干预
+          if (!snap.hasFocus) this._showForChallenge(win);
         }
       }
 
       // 硬网络错误 + 页面上没有任何挑战迹象 → 是代理/网络问题，立刻失败
-      if (HARD_NET_ERROR.test(loadError) && !challengeSeenAt && Date.now() - started > 4000) {
+      if (HARD_NET_ERROR.test(loadError) && !challengeSeen && Date.now() - started > 4000) {
         return { network: true, error: loadError, last };
-      }
-
-      // 卡在挑战页太久（自动挑战没自己跳转）→ 主动重新导航一次。
-      // 真人遇到这种情况也是刷新一下，比傻等 120 秒强得多。
-      if (challengeSeenAt && reloads < 2 && Date.now() - challengeSeenAt > reloadAfter) {
-        reloads++;
-        challengeSeenAt = Date.now();
-        await navigate();
-        if (!shown) { this._showForChallenge(win); shown = true; }
-        continue;
-      }
-
-      if (!shown && Date.now() - started > silent) {
-        // 自动挑战也可能因为后台节流卡住，给一次窗口显示的机会
-        this._showForChallenge(win);
-        shown = true;
       }
 
       await sleep(step);
     }
-    return { timeout: true, last, error: loadError, navigations };
+    return { timeout: true, last, error: loadError };
   }
 
   /* ------------------------------------------------------------------ */
@@ -329,86 +306,69 @@ class PageFetcher {
       if (!(await this._clearanceExpiringSoon())) return true;
     }
 
-    this.starting = this._verifyLoop(force)
+    this.starting = this._verifyLoop()
       .finally(() => { this.starting = null; });
     return this.starting;
   }
 
-  async _verifyLoop(force) {
+  async _verifyLoop() {
     const win = await this._ensureWindow();
     // 记下本次验证属于哪一代：期间若用户点了「清除验证缓存」/换了代理，
     // epoch 会变，本循环就该安静退出，而不是把状态覆盖成超时错误。
     const epoch = this.epoch;
     const stale = () => this.epoch !== epoch;
-    let lastReason = '';
 
-    // 最多两轮：第一轮完整等待；若明确是挑战复发，第二轮换一个全新窗口再试
-    for (let attempt = 0; attempt < 2; attempt++) {
+    this._setState('verifying', '正在通过站点验证');
+
+    const outcome = await this._loadAndWait(win, { total: this.verifyTimeout });
+
+    // 等待期间被取消（用户点了清除缓存 / 换代理）：什么都不改，安静返回
+    if (stale()) return false;
+
+    if (outcome.ok) {
+      this.ready = true;
+      this.stats.verifications++;
+      this.stats.lastVerificationAt = Date.now();
+      await this._refreshCookieCache(true);
       if (stale()) return false;
-      this._setState('verifying', attempt === 0 ? '正在通过站点验证' : '重新验证站点');
-
-      const outcome = await this._loadAndWait(win, {
-        total: this.verifyTimeout,
-        silent: attempt === 0 ? this.silentWindow : 0
-      });
-
-      // 等待期间被取消（用户点了清除缓存 / 换代理）：什么都不改，安静返回
-      if (stale()) return false;
-
-      if (outcome.ok) {
-        this.ready = true;
-        this.stats.verifications++;
-        this.stats.lastVerificationAt = Date.now();
-        await this._refreshCookieCache(true);
-        if (stale()) return false;
-        this._setState('ready', '');
-        this._settleWindow(win);
-        this._scheduleIdle();
-        return true;
-      }
-
-      if (outcome.blocked) {
-        this.ready = false;
-        this.stats.regionBlocks++;
-        const message = '站点对当前网络出口返回 451（地区封锁）。请切换到日本/美国等可用节点后重试。';
-        this._setState('blocked', message);
-        this._settleWindow(win);
-        throw Object.assign(new Error(message), { regionBlocked: true, status: 451 });
-      }
-
-      // 硬网络错误（代理挂了 / DNS 不通）：不要重试两轮，直接给出可读报错
-      if (outcome.network) {
-        this.ready = false;
-        const message = `无法连接到站点（${outcome.error}）。请检查代理是否可用，或改用其他节点。`;
-        this.stats.lastError = message;
-        this._setState('error', message);
-        this._settleWindow(win);
-        throw Object.assign(new Error(message), { network: true });
-      }
-
-      lastReason = outcome.last
-        ? `标题「${outcome.last.title}」/ ${outcome.last.len} 字节`
-        : '页面无响应';
-
-      // 明确是挑战但打不开 → 换个干净窗口再来一次。
-      // 这里只能用 _closeWindow()：用公共 close() 会自增 epoch，
-      // 把自己这一轮也判成"被取消"，重试就永远走不到第二轮。
-      if (attempt === 0) {
-        this._closeWindow();
-        this._setState('verifying', '重新创建验证窗口');
-        await sleep(1200);
-      }
+      this._setState('ready', '');
+      this._settleWindow(win);
+      this._scheduleIdle();
+      return true;
     }
 
-    if (stale()) return false;
+    if (outcome.blocked) {
+      this.ready = false;
+      this.stats.regionBlocks++;
+      const message = '站点对当前网络出口返回 451（地区封锁）。请切换到日本/美国等可用节点后重试。';
+      this._setState('blocked', message);
+      this._settleWindow(win);
+      throw Object.assign(new Error(message), { regionBlocked: true, status: 451 });
+    }
+
     this.ready = false;
-    this.stats.lastError = `站点验证超时（${lastReason}）`;
-    this._setState('error', this.stats.lastError);
-    this._settleWindow(this.win);
-    throw Object.assign(
-      new Error(`站点验证超时（${lastReason}）。请检查代理是否可用、或改用其他节点后点「站点自检」。`),
-      { challenge: true }
-    );
+    this._settleWindow(win);
+
+    // 硬网络错误（代理挂了 / DNS 不通）：给出可读报错
+    if (outcome.network) {
+      const message = `无法连接到站点（${outcome.error}）。请检查代理是否可用，或改用其他节点。`;
+      this.stats.lastError = message;
+      this._setState('error', message);
+      throw Object.assign(new Error(message), { network: true });
+    }
+
+    // 挑战超时。v1.1.0 会在这里「换个干净窗口再试一轮」，
+    // 但实测重复挑战只会让 Cloudflare 对这个出口的印象更差，移除。
+    const reason = outcome.last
+      ? `标题「${outcome.last.title}」/ ${outcome.last.len} 字节`
+      : '页面无响应';
+    const outdated = identity.diagnostics().kernelOutdated;
+    const message = outdated
+      ? `站点验证超时（${reason}）。当前 Chromium 内核过旧（${process.versions.chrome}），Cloudflare 会持续挑战；请升级 Electron。`
+      : `站点验证超时（${reason}）。请点「站点自检」查看详情，或稍后重试。`;
+    this.stats.lastError = message;
+    this._setState('error', message);
+    throw Object.assign(new Error(message), { challenge: true });
   }
 
   /* ------------------------------------------------------------------ */
@@ -594,9 +554,11 @@ class PageFetcher {
     const push = (name, detail) => steps.push({ name, detail, at: new Date().toISOString() });
 
     try {
-      push('检查浏览器身份', `UA=${identity.USER_AGENT}`);
-      await identity.init();
-      push('读取 Client Hints', JSON.stringify(identity.diagnostics()));
+      const sec = identity.diagnostics();
+      push('内核版本', `Electron ${sec.electron} / Chromium ${sec.chrome}${sec.kernelOutdated ? '  ⚠️ 过旧' : ''}`);
+      if (sec.kernelOutdated) {
+        report.error = `Chromium 内核过旧（${sec.chrome}），Cloudflare 会持续挑战。请升级 Electron。`;
+      }
 
       const cookieCache = await this._refreshCookieCache(true);
       report.cookies = cookieCache.list.map((c) => c.name);
@@ -632,7 +594,7 @@ class PageFetcher {
         ? Math.max(0, Math.round((cookieAfter.clearanceExpiry - Date.now()) / 1000))
         : 0;
 
-      if (!report.ok) {
+      if (!report.ok && !report.error) {
         report.error = report.regionBlocked
           ? '站点对当前出口返回 451（地区封锁），请切换代理节点'
           : '验证通过但首页仍被挑战，请稍后再试或更换节点';

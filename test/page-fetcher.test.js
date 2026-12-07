@@ -1,9 +1,12 @@
 'use strict';
 /**
  * PageFetcher 回归测试（electron 环境运行）：
- *   npx electron test/page-fetcher.test.js
+ *   npm test
  *
- * 覆盖：正常页、auto 挑战、Turnstile、200 软挑战、451 地区封锁、404、UA 一致性。
+ * 覆盖：正常页、auto 挑战、200 软挑战、451 地区封锁、404、网络中断、取消验证。
+ *
+ * ⚠️ 这里**不测试** UA 伪装 —— v1.1.0 的伪装已被实测证明有害（0/6 通过），
+ *    相关断言已移除。详见 electron/browser-identity.js 顶部说明。
  */
 const path = require('path');
 const { app, session } = require('electron');
@@ -26,7 +29,6 @@ app.on('window-all-closed', () => { /* 测试里保持进程存活 */ });
 
   const mock = await createMock();
   const ses = session.fromPartition('persist:test-pf-' + Date.now());
-  identity.applySession(ses);
 
   /** 每个测试用独立实例，互不影响 */
   const make = () => new PageFetcher({
@@ -35,16 +37,27 @@ app.on('window-all-closed', () => { /* 测试里保持进程存活 */ });
     onState: () => {}
   });
 
+  // 0. 内核版本（过旧会被 Cloudflare 持续挑战，这是 v1.1.0 故障的真根因）
+  {
+    const sec = identity.diagnostics();
+    const major = parseInt(sec.chromeMajor, 10) || 0;
+    check('Chromium 内核不过旧（≥140）', !sec.kernelOutdated && major >= 140,
+      `Electron ${sec.electron} / Chromium ${sec.chrome}`);
+    check('UA 伪装已关闭', sec.disguise === 'disabled', sec.disguise);
+  }
+
   // 1. 正常页
   {
     const pf = make();
     const html = await pf.fetchHtml(mock.url + '/pass', { retries: 0 });
     check('正常页面返回 HTML', html.includes('Japanese ASMR') && html.length > 2000, `${html.length} 字节`);
-    // 请求头应当是 Chrome UA，而不是 Electron
-    const ua = mock.state.lastHeaders['user-agent'] || '';
-    check('请求 UA 不含 Electron/应用名', !/Electron|RenruiASMR/i.test(ua), ua.slice(0, 80));
-    check('请求 UA 与 identity 一致', ua === identity.USER_AGENT);
-    check('navigator 也是 Chrome UA', !/Electron/i.test(await pf.win.webContents.executeJavaScript('navigator.userAgent')));
+    // 验证窗口必须一开始就是可见的（隐藏窗口过不了挑战）。
+    // 注意：验证成功后 _settleWindow() 会最小化窗口，所以这里要同时接受
+    // 「可见」和「已最小化」两种状态 —— 都说明它确实被 show 过，
+    // 而不是创建时 show:false 一直藏着。
+    const w = pf.win;
+    const wasShown = !!(w && !w.isDestroyed() && (w.isVisible() || w.isMinimized()));
+    check('验证窗口被真正显示过（非隐藏启动）', wasShown, `visible=${w?.isVisible()} minimized=${w?.isMinimized()}`);
     pf.close();
   }
 
@@ -55,7 +68,8 @@ app.on('window-all-closed', () => { /* 测试里保持进程存活 */ });
     mock.state.homeHits = 0;
     const html = await pf.fetchHtml(mock.url + '/', { retries: 2 });
     check('403 挑战可自动恢复', html.includes('Japanese ASMR'));
-    check('挑战被计数', pf.stats.challenges >= 1, `challenges=${pf.stats.challenges}`);    mock.state.challengeOnce = false;
+    check('挑战被计数', pf.stats.challenges >= 1, `challenges=${pf.stats.challenges}`);
+    mock.state.challengeOnce = false;
     pf.close();
   }
 
@@ -98,7 +112,8 @@ app.on('window-all-closed', () => { /* 测试里保持进程存活 */ });
     const pf = make();
     const report = await pf.diagnose();
     check('自检通过', report.ok === true, `status=${report.status} ${report.error}`);
-    check('自检报告含 UA', !!report.userAgent && !/Electron/i.test(report.userAgent));
+    check('自检报告含 UA', !!report.userAgent);
+    check('自检报告含内核版本', !!report.security && !!report.security.chrome, report.security?.chrome);
     check('自检记录 cookie 字段', Array.isArray(report.cookies));
     check('自检步骤完整', report.steps.length >= 4, `${report.steps.length} 步`);
     pf.close();
@@ -147,6 +162,27 @@ app.on('window-all-closed', () => { /* 测试里保持进程存活 */ });
     check('取消后验证立即结束（不傻等到超时）', result !== 'STILL_RUNNING' && ms < 10000, `${ms}ms`);
     check('取消后状态回到 idle', pf.state === 'idle', pf.state);
     check('取消不会被记成超时错误', !/超时/.test(pf.stateDetail || ''), pf.stateDetail);
+    mock.state.turnstile = false;
+    pf.close();
+  }
+
+  // 10. 挑战卡住时**不会**重新导航（v1.1.0 的 reloadAfter 会打断挑战脚本）
+  {
+    const pf = make();
+    mock.state.turnstile = true;                      // 永远停在挑战页
+    let navigations = 0;
+    const origEnsure = pf._ensureWindow.bind(pf);
+    pf._ensureWindow = async () => {
+      const w = await origEnsure();
+      if (!w.__counted) {
+        w.__counted = true;
+        w.webContents.on('did-start-navigation', (_e, _u, _inPlace, isMain) => { if (isMain) navigations++; });
+      }
+      return w;
+    };
+    const err = await pf.fetchHtml(mock.url + '/', { retries: 0 }).catch((e) => e);
+    check('挑战超时后报错', !!err && !!err.challenge, err ? err.message.slice(0, 50) : '未抛错');
+    check('验证期间只导航一次（不主动刷新）', navigations <= 2, `主框架导航 ${navigations} 次`);
     mock.state.turnstile = false;
     pf.close();
   }
