@@ -62,8 +62,7 @@
     <header class="topbar">
       <div class="search-wrap">
         <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input id="search" type="search" aria-label="搜索作品、声优、社团" aria-keyshortcuts="Control+F" placeholder="搜索作品、声优、社团…（回车搜索）" autocomplete="off" spellcheck="false">
-        <kbd aria-hidden="true">Ctrl+F</kbd>
+        <input id="search" type="search" aria-label="搜索作品、声优、社团" placeholder="搜索作品、声优、社团…（回车搜索）" autocomplete="off" spellcheck="false">
       </div>
       <div class="topbar-actions">
         <button class="icon-btn" id="btnRefresh" title="刷新">
@@ -165,8 +164,17 @@
             <input id="libraryFilter" type="search" aria-label="筛选本地音频" placeholder="筛选文件名或文件夹" autocomplete="off">
           </div>
           <span class="view-sub library-root" id="libraryRoot"></span>
+          <select id="librarySort" aria-label="本地音频排序">
+            <option value="recent">最近修改</option>
+            <option value="name">名称顺序</option>
+            <option value="size">大小降序</option>
+          </select>
+          <div class="library-modes" role="group" aria-label="本地库视图">
+            <button type="button" data-layout="grid" title="封面网格" aria-label="封面网格" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/></svg></button>
+            <button type="button" data-layout="list" title="紧凑列表" aria-label="紧凑列表" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg></button>
+          </div>
         </div>
-        <div class="task-list" id="libraryList"></div>
+        <div id="libraryList" data-layout="grid"></div>
         <button class="btn ghost library-more" id="btnLibraryMore" type="button" hidden>显示更多</button>
       </div>
 

@@ -316,16 +316,23 @@ function setView(name) {
 
 /* ---------------- 作品卡片 ---------------- */
 
+function actorLinks(actors, className) {
+  // Cached and indexed names may still include closing punctuation from the title.
+  const names = new Map();
+  for (const actor of actors || []) {
+    const jp = (actor.jp || '').replace(/^[\s【\[「『［]+/, '').split(/[】\]」』］]/, 1)[0].trim();
+    if (jp && !names.get(jp)) names.set(jp, actor.slug);
+  }
+  return [...names].map(([jp, slug]) => {
+    const name = esc(jp);
+    return slug
+      ? `<button type="button" lang="ja" class="${className}" data-cv="${esc(slug)}" title="查看 ${name} 的全部作品">${name}</button>`
+      : `<span lang="ja" class="${className}">${name}</span>`;
+  }).join('、');
+}
+
 function cardActorHtml(card) {
-  const tag = card.cvTags?.[0];
-  const name = tag?.jp || tag?.en || card.cvJp || card.cv;
-  if (!name) return '';
-  const slug = tag?.slug || card.cvSlug;
-  const japanese = tag?.jp || card.cvJp || containsKana(name);
-  const label = japanese ? `<span lang="ja">${esc(name)}</span>` : esc(name);
-  return slug
-    ? `<button class="card-cv" data-cv="${esc(slug)}" title="查看该声优的全部作品">${label}</button>`
-    : `<span class="card-cv">${label}</span>`;
+  return actorLinks(card.cvList || card.cvTags, 'card-cv');
 }
 
 function cardHtml(card, ref) {
@@ -351,7 +358,7 @@ function cardHtml(card, ref) {
         <h3 class="card-title"${containsKana(card.title) ? ' lang="ja"' : ''}><button class="card-open" title="${esc(card.title)}">${esc(card.title)}</button></h3>
         <div class="card-meta">
           ${card.rj ? `<span class="card-rj">${esc(card.rj)}</span>` : ''}
-          ${actor && card.rj ? '<span class="dot">·</span>' : ''}${actor}
+          <span class="card-actors">${actor}</span>
         </div>
       </div>
     </article>`;
@@ -445,7 +452,7 @@ function renderLoadError(grid, title, error, retry) {
 
 /* ---------------- 首页 ---------------- */
 
-const HOME_CACHE_KEY = 'renrui:home:v1';
+const HOME_CACHE_KEY = 'renrui:home:v6';
 const HOME_CACHE_FRESH_MS = 2 * 60 * 1000;
 let homeFirstPage = null;
 let homeActorTimer;
@@ -482,22 +489,27 @@ function renderHomePage(data) {
 }
 
 async function loadHomeActors(data, isCurrent) {
-  const pending = data.cards.filter((card) => card.cv && !card.cvSlug && !card.cvTags?.length);
+  const pending = data.cards.filter(card => card.cv &&
+    (!card.cvList?.length || card.cvList.some(a => !a.jp || !a.slug)));
   if (!pending.length) return;
   try {
-    const matches = await window.api.enrichCardActors(pending.map(({ id, cv }) => ({ id, cv })));
-    if (!isCurrent() || !matches.length) return;
-    const byId = new Map(matches.map((match) => [match.id, match]));
-    const cards = new Map(data.cards.map((card) => [card.id, card]));
-    $$('#homeGrid [data-card-id]').forEach((row) => {
-      const match = byId.get(row.dataset.cardId);
-      if (!match) return;
-      const card = cards.get(match.id);
-      Object.assign(card, match);
-      const actor = $('.card-cv', row);
-      if (actor) actor.outerHTML = cardActorHtml(card);
-    });
-    saveHomeCache(data);
+    const rows = new Map($$('#homeGrid [data-card-id]').map(row => [row.dataset.cardId, row]));
+    async function worker() {
+      while (pending.length && isCurrent()) {
+        const card = pending.shift();
+        const { id, cv, cvTags } = card;
+        const [match] = await window.api.enrichCardActors([{ id, cv, cvTags }]);
+        if (!isCurrent() || !match) continue;
+        const row = rows.get(String(id));
+        if (!row?.isConnected) continue;
+        const before = cardActorHtml(card);
+        card.cvList = match.cvList;
+        const after = cardActorHtml(card);
+        if (before !== after) $('.card-actors', row).innerHTML = after;
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
+    if (isCurrent()) saveHomeCache(data);
   } catch { /* 声优信息补充失败时仍可浏览作品。 */ }
 }
 
@@ -509,7 +521,7 @@ function scheduleHomeActors() {
     const run = pendingHomeActors;
     pendingHomeActors = null;
     run?.();
-  }, 1500);
+  }, 0);
 }
 
 function queueHomeActors(data, isCurrent) {
@@ -566,9 +578,9 @@ async function loadHome(page = 1, { startup = false } = {}) {
     const previous = new Map(cached?.cards.map((card) => [card.id, card]));
     for (const card of data.cards) {
       const old = previous.get(card.id);
-      if (old?.cvSlug && old.cv === card.cv) {
-        card.cvJp = old.cvJp;
-        card.cvSlug = old.cvSlug;
+      if (old?.cvList?.length && old.cv === card.cv && old.cvList.every(a => a.jp) &&
+          !card.cvList?.every(a => a.jp && a.slug) && JSON.stringify(old.cvTags) === JSON.stringify(card.cvTags)) {
+        card.cvList = old.cvList;
       }
     }
     sub.textContent = `第 ${data.currentPage} 页 · 共 ${data.maxPage} 页`;
@@ -814,7 +826,7 @@ async function openCv(slug, page = 1, orderby = '') {
       if (!isCurrent()) return;
       all.reverse();
       state.cvAllPosts = all;
-      state.pages.cv = Math.max(1, Math.min(page, Math.ceil(all.length / 14)));
+      state.pages.cv = Math.max(1, Math.min(page, Math.ceil(all.length / 16)));
       renderCvPostsPage(state.pages.cv);
     } else {
       const data = await window.api.browse({ kind: 'cv', tag: slug, page });
@@ -847,7 +859,7 @@ async function fetchAllCvPosts(slug) {
 /** 本地分页渲染（倒序模式用） */
 function renderCvPostsPage(page) {
   const all = state.cvAllPosts || [];
-  const per = 14;
+  const per = 16;
   const total = Math.max(1, Math.ceil(all.length / per));
   const slice = all.slice((page - 1) * per, page * per);
   const grid = $('#cvPostGrid');
@@ -957,22 +969,8 @@ async function openDetail(link) {
   if (post.circle) badges.push(`<span class="badge">${esc(post.circle)}</span>`);
   $('#dBadges').innerHTML = badges.join('');
 
-  // 声优：优先显示日文原名，并做成可点击的入口（跳到该声优的全部作品）
-  const cvHtml = (() => {
-    const actors = post.cvList && post.cvList.length
-      ? post.cvList
-      : (post.cv ? [{ slug: '', jp: '', en: post.cv, label: post.cv, raw: post.cv }] : []);
-    if (!actors.length) return '';
-    const links = actors.map((a) => {
-      const name = a.jp || a.en || a.label || '';
-      const label = a.jp || containsKana(name) ? `<span lang="ja">${esc(name)}</span>` : esc(name);
-      const sub = a.jp && a.en && a.en !== a.jp ? `<em>${esc(a.en)}</em>` : '';
-      return a.slug
-        ? `<button class="cv-link" data-cv="${esc(a.slug)}" title="查看 ${esc(a.jp || a.en)} 的全部作品">${label}${sub}</button>`
-        : `<b>${label}</b>`;
-    });
-    return `<span class="cv-cell">声优 ${links.join('<i>、</i>')}</span>`;
-  })();
+  const links = actorLinks(post.cvList, 'cv-link');
+  const cvHtml = links ? `<span class="cv-cell">声优 <span>${links}</span></span>` : '';
 
   $('#dMeta').innerHTML = [
     post.rj ? `<span>RJ 号 <b>${esc(post.rj)}</b></span>` : '',
@@ -981,7 +979,7 @@ async function openDetail(link) {
   ].filter(Boolean).join('');
 
   // 点击声优名 → 关闭详情，跳到声优页
-  $$('#dMeta .cv-link').forEach((a) => a.addEventListener('click', async (e) => {
+  $$('#dMeta .cv-link[data-cv]').forEach((a) => a.addEventListener('click', async (e) => {
     e.preventDefault();
     const slug = a.dataset.cv;
     closeDetail();
@@ -1004,7 +1002,7 @@ async function openDetail(link) {
   $$('#dChapters button[data-seek]').forEach((b) => b.addEventListener('click', () => seekPreview(+b.dataset.seek)));
 
   $('#dTags').innerHTML = post.tags.length
-    ? post.tags.slice(0, 24).map((t) => `<button class="chip" data-copy="${esc(t)}" title="点击复制">${esc(t)}</button>`).join('')
+    ? post.tags.map((t) => `<button class="chip" lang="ja" data-copy="${esc(t)}" title="点击复制">${esc(t)}</button>`).join('')
     : '<span class="chapter-empty">无标签</span>';
   $$('#dTags .chip[data-copy]').forEach((el) => el.addEventListener('click', async () => {
     const text = el.dataset.copy;
@@ -1547,9 +1545,15 @@ const libraryCoverObserver = new IntersectionObserver((entries) => {
     const image = entry.target;
     libraryCoverObserver.unobserve(image);
     if (!image.isConnected) continue;
+    const credits = image.closest('.library-file').querySelector('.library-actors');
+    if (!credits.childElementCount) {
+      window.api.localActors(image.dataset.root, image.dataset.file).then(actors => {
+        if (credits.isConnected) credits.innerHTML = actorLinks(actors, 'card-cv');
+      }).catch(() => {});
+    }
     window.api.localCover(image.dataset.root, image.dataset.file).then((cover) => {
       if (!cover || !image.isConnected) return;
-      image.onload = () => image.parentElement.classList.add('ready');
+      image.onload = () => image.parentElement?.classList.add('ready');
       image.src = cover;
     }).catch(() => {});
   }
@@ -1560,7 +1564,10 @@ function renderLibrary() {
   const query = $('#libraryFilter').value.trim().normalize('NFC').toLowerCase();
   const filtered = query
     ? files.filter((file) => file.relativePath.normalize('NFC').toLowerCase().includes(query))
-    : files;
+    : files.slice();
+  const sort = $('#librarySort').value;
+  if (sort === 'size') filtered.sort((a, b) => b.size - a.size);
+  if (sort === 'name') filtered.sort((a, b) => a.title.localeCompare(b.title, 'ja', { numeric: true }));
   const status = $('#libraryStatus');
   const count = filtered.length === files.length ? `${files.length} 个音频` : `${filtered.length} / ${files.length} 个音频`;
   status.textContent = skipped ? `${count} · ${skipped} 项无法读取` : count;
@@ -1573,22 +1580,30 @@ function renderLibrary() {
     list.innerHTML = `<div class="empty"><p>${files.length ? '没有匹配的音频' : '下载目录里还没有音频'}</p></div>`;
     return;
   }
-  list.innerHTML = filtered.slice(0, libraryLimit).map((file) => `
-    <article class="task library-file">
-      <div class="task-thumb library-cover">
+  list.innerHTML = filtered.slice(0, libraryLimit).map((file) => {
+    const rj = file.title.match(/^RJ\d{6,9}(?!\d)/i)?.[0] || '';
+    const title = file.title.slice(rj.length).trim() || file.title;
+    const path = esc(file.relativePath);
+    return `
+    <article class="library-file">
+      <button class="library-cover" type="button" data-file="${path}" data-library-action="open" aria-label="打开 ${esc(file.title)}">
         <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M9 18V5l10-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
         <img alt="" data-root="${esc(root)}" data-file="${esc(file.relativePath)}">
-      </div>
-      <div class="task-main">
-        <button class="library-title" type="button" data-file="${esc(file.relativePath)}" data-library-action="open"
-          title="${esc(file.title)}">${esc(file.title)}</button>
-        <div class="task-sub">
-          ${file.folder ? `<span class="library-folder" title="${esc(file.folder)}">${esc(file.folder)}</span><span class="dot"></span>` : ''}
-          <span>${esc(file.format)}</span><span class="dot"></span><span>${fmtBytes(file.size)}</span>
+        <span class="library-play" aria-hidden="true">▶</span>
+      </button>
+      <div class="library-info">
+        <button class="library-title" type="button" data-file="${path}" data-library-action="open"
+          title="${path}">${esc(title)}</button>
+        <div class="library-meta">
+          ${rj && title !== file.title ? `<b>${rj}</b>` : ''}
+          <span>${esc(file.format)} · ${fmtBytes(file.size)}</span>
+          ${file.folder ? `<span class="library-folder" title="${esc(file.folder)}">${esc(file.folder)}</span>` : ''}
         </div>
+        <div class="library-actors" aria-label="声优">${actorLinks(file.cvList, 'card-cv')}</div>
       </div>
-      <button class="btn ghost small" type="button" data-file="${esc(file.relativePath)}" data-library-action="reveal">定位文件</button>
-    </article>`).join('');
+      <button class="library-reveal" type="button" title="定位文件" aria-label="定位文件" data-file="${path}" data-library-action="reveal"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
+    </article>`;
+  }).join('');
   $$('.library-cover img', list).forEach((image) => libraryCoverObserver.observe(image));
 }
 
@@ -1623,6 +1638,17 @@ async function loadLibrary() {
 }
 
 function bindLibrary() {
+  const modes = $$('.library-modes button');
+  const setLayout = (layout) => {
+    $('#libraryList').dataset.layout = layout;
+    modes.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.layout === layout)));
+  };
+  try { if (localStorage.getItem('renrui:library-layout') === 'list') setLayout('list'); } catch {}
+  modes.forEach(b => b.onclick = () => {
+    setLayout(b.dataset.layout);
+    try { localStorage.setItem('renrui:library-layout', b.dataset.layout); } catch {}
+  });
+  $('#librarySort').onchange = () => { if (libraryResult) renderLibrary(); };
   $('#btnLibraryRefresh').onclick = () => loadLibrary();
   $('#btnLibraryFolder').onclick = () => window.api.openDir(state.config.downloadDir);
   $('#libraryFilter').addEventListener('input', () => {
@@ -1634,6 +1660,12 @@ function bindLibrary() {
     renderLibrary();
   };
   $('#libraryList').addEventListener('click', async (event) => {
+    const actor = event.target.closest('.card-cv[data-cv]');
+    if (actor) {
+      setView('cv');
+      if (!state.cvLoaded) await loadCvList();
+      return openCv(actor.dataset.cv);
+    }
     const button = event.target.closest('button[data-library-action]');
     if (!button || !libraryResult) return;
     try {
@@ -1733,12 +1765,6 @@ async function boot() {
         (current || document.body).appendChild(toasts);
       }
     });
-  });
-  document.addEventListener('keydown', (e) => {
-    if (!e.ctrlKey || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'f' || $('dialog[open]')) return;
-    e.preventDefault();
-    $('#search').focus();
-    $('#search').select();
   });
 
   // 播放器

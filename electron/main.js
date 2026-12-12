@@ -6,7 +6,7 @@
  * 再用 ffmpeg 无损封装成 M4A（或转成 MP3），不落地任何视频文件。
  */
 
-const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
@@ -15,6 +15,7 @@ const { spawn, execFile } = require('child_process');
 const { pathToFileURL } = require('node:url');
 const { PageFetcher } = require('./page-fetcher');
 const identity = require('./browser-identity');
+const { nameKey, parseCvLabel, readCredits, resolveActors, japaneseTags } = require('./work-labels');
 
 const APP_NAME = '人瑞ASMR';        // 界面显示名（窗口标题、关于页）
 // 注意：app.setName() 绝对不能传中文！
@@ -326,23 +327,8 @@ function parseCards($) {
     const body = li.html() || '';
     const img = li.find('img').first().attr('data-src') || li.find('img').first().attr('src') || '';
     const rj = (body.match(/RJ\d{7,8}/) || [])[0] || '';
-    const cv = cleanText((body.match(/CV:\s*([^<]*)/) || [])[1] || '');
-
-    // 卡片内如果真有声优 tag 链接，也一并收集
-    const cvTags = [];
-    const tagNodes = li.find('a[href*="/tag/"]').toArray();
-    for (const te of tagNodes) {
-      const t = cleanText($(te).text());
-      if (!t || !/[【\[]/.test(t)) continue;
-      const mm = /japaneseasmr\.com\/tag\/([^"?#]+)/.exec($(te).attr('href') || '');
-      if (!mm) continue;
-      const slug = mm[1].replace(/\/+$/, '');
-      const info = parseCvLabel(t);
-      const cvLower = cv.toLowerCase();
-      const nameOk = cvLower && (cvLower.includes(info.en.toLowerCase().split(' ')[0]) || (info.jp && cv.includes(info.jp)));
-      if (!nameOk) continue;
-      if (!cvTags.some((x) => x.slug === slug)) cvTags.push({ slug, ...info });
-    }
+    const cv = cleanText(readCredits(li));
+    const cvTags = resolveActors(cv, actorTags(li, $));
 
     const cats = [];
     li.find('a[rel="category tag"]').toArray().forEach((cn) => {
@@ -387,56 +373,10 @@ async function parsePost(html, url, { useCvIndex = true } = {}) {
   const $ = loadHtml(html);
   const title = cleanText($('h1.page-title').first().text()) || cleanText($('title').text());
   const workTitle = cleanText($('#work_title_jp').text()) || title;
-  const cvText = cleanText($('#voice_actors').text()).replace(/^CV:?\s*/i, '');
+  const cvText = cleanText(readCredits($.root(), title) || readCredits($.root(), workTitle));
   const rj = (html.match(/RJ\d{7,8}/) || [])[0] || '';
-
-  // 把页面里的声优 tag 链接抓出来，界面就能点进「这个声优的全部作品」
-  // 判定方式：先用 /cv/ 名单精确判断，再退回「文本与 CV 字段匹配」
-  const cvActors = [];
-  {
-    let cvMap = null;
-    if (useCvIndex) {
-      try { cvMap = await loadCvIndex(); } catch { cvMap = null; }
-    }
-
-    const seenCv = new Set();
-    const candidates = [];
-    $('a[href*="/tag/"]').each((_, el) => {
-      const m = /japaneseasmr\.com\/tag\/([^"?#]+)/.exec($(el).attr('href') || '');
-      if (!m) return;
-      const slug = m[1].replace(/\/+$/, '');
-      if (seenCv.has(slug)) return;
-      const t = cleanText($(el).text());
-      if (!t) return;
-      candidates.push({ slug, text: t });
-    });
-
-    const cvLower = (cvText || '').toLowerCase();
-    for (const c of candidates) {
-      // 1) 在 /cv/ 名单里 → 直接认定为声优
-      if (cvMap && cvMap.has(c.slug)) {
-        const info = cvMap.get(c.slug);
-        // 名单很长，必须确认和本作品的 CV 字段对得上，否则会把无关声优也带出来
-        const enOk = info.en && cvLower.includes(info.en.toLowerCase().split(' ')[0]);
-        const jpOk = info.jp && cvText.includes(info.jp);
-        const rawOk = cvText.includes(info.en) || (info.jp && info.jp.includes(cvText));
-        if (enOk || jpOk || rawOk) {
-          seenCv.add(c.slug);
-          cvActors.push({ slug: c.slug, ...info, url: SITE + '/tag/' + c.slug + '/' });
-        }
-        continue;
-      }
-      // 2) 不在名单（如纯日文声优）→ 用文本匹配兜底
-      const info = parseCvLabel(c.text);
-      const enMatch = info.en && cvLower.includes(info.en.toLowerCase().split(' ')[0]);
-      const jpMatch = info.jp && cvText.includes(info.jp);
-      const plainMatch = !info.jp && cvText.includes(info.en);
-      if (enMatch || jpMatch || plainMatch) {
-        seenCv.add(c.slug);
-        cvActors.push({ slug: c.slug, ...info, url: SITE + '/tag/' + c.slug + '/' });
-      }
-    }
-  }
+  if (useCvIndex) await loadCvIndex().catch(() => {});
+  const cvActors = resolveActors(cvText, actorTags($.root(), $), useCvIndex ? cvIndexCache : {});
 
   // m3u8 可能出现在 <source>、<audio src> 或脚本变量里
   let audioUrl = '';
@@ -500,7 +440,7 @@ async function parsePost(html, url, { useCvIndex = true } = {}) {
     url,
     title, workTitle, cv: cvText, cvList: cvActors, rj, audioUrl, cover: cover ? absUrl(cover, url) : '',
     images: [...new Set(images)],
-    cats, tags, chapters, date, desc, workDate, circle
+    cats, tags: japaneseTags(tags, cvActors), chapters, date, desc, workDate, circle
   };
 }
 
@@ -1084,9 +1024,46 @@ function listLocalAudio(directory = config.downloadDir) {
     task.status !== 'done' && task.pendingOutputPath === file));
 }
 
-ipcMain.handle('library:list', (event) => {
+const libraryCvCache = new Map();
+const libraryCvPending = new Map();
+let libraryCvQueue = Promise.resolve();
+
+ipcMain.handle('library:list', async (event) => {
   checkLibrarySender(event);
-  return listLocalAudio();
+  const result = await listLocalAudio();
+  for (const item of result.files) {
+    const key = `${path.join(result.root, item.relativePath)}:${item.modifiedAt}:${item.size}`;
+    item.cvList = libraryCvCache.get(key);
+  }
+  return result;
+});
+
+ipcMain.handle('library:actors', async (event, root, relativePath) => {
+  checkLibrarySender(event);
+  if (root !== path.resolve(config.downloadDir)) return [];
+  const { resolveLocalAudio } = require('./local-library');
+  const { readArtist, libraryCredits } = require('./library-credits');
+  const file = await resolveLocalAudio(root, relativePath);
+  const stat = await fsp.stat(file);
+  const key = `${path.join(root, relativePath)}:${stat.mtimeMs}:${stat.size}`;
+  if (libraryCvCache.has(key)) return libraryCvCache.get(key);
+  if (libraryCvPending.has(key)) return libraryCvPending.get(key);
+  // Serialize local probes only; a slow index lookup must not block cover extraction.
+  const artist = libraryCvQueue.then(async () => readArtist((await findFFmpeg())?.path, file));
+  libraryCvQueue = artist.catch(() => '');
+  const result = artist.then(value => libraryCredits(path.parse(file).name, value, async () => {
+    await loadCvIndex();
+    return cvIndexCache;
+  }, async rj => {
+    const html = await fetchWithRetry(`${SITE}/search/${rj}/`, { referer: SITE + '/', tries: 1, timeout: 10000 });
+    return parseCards(loadHtml(html)).find(card => card.rj === rj);
+  })).then(actors => {
+    if (actors.length) libraryCvCache.set(key, actors);
+    if (libraryCvCache.size > 1000) libraryCvCache.delete(libraryCvCache.keys().next().value);
+    return actors;
+  }).finally(() => libraryCvPending.delete(key));
+  libraryCvPending.set(key, result);
+  return result;
 });
 
 ipcMain.handle('history:list', (event) => {
@@ -1253,21 +1230,14 @@ ipcMain.handle('site:tags', async () => {
 
 /* ---------------- 声优（CV） ---------------- */
 
-/**
- * 站点的声优以 tag 形式存在，标签文本形如：
- *   "Kokko Kohanai 【小花衣こっこ】"  →  英文名 + 日文原名
- * 作品页 #voice_actors 只显示英文名，所以中文用户很难认。
- * 这里统一解析成 { en, jp, label } 三个字段给界面用。
- */
-function parseCvLabel(raw) {
-  const text = cleanText(raw);
-  const m = /^(.*?)\s*[【\[](.+?)[】\]]\s*$/.exec(text);
-  if (m) {
-    const en = m[1].trim();
-    const jp = m[2].trim();
-    return { en, jp, label: jp || en, raw: text };
-  }
-  return { en: text, jp: '', label: text, raw: text };
+function actorTags(scope, $) {
+  const candidates = [];
+  scope.find('a[href*="/tag/"]').each((_, el) => {
+    const match = /\/tag\/([^/?#]+)/.exec($(el).attr('href') || '');
+    const text = cleanText($(el).text());
+    if (match && text) candidates.push({ slug: match[1], ...parseCvLabel(text) });
+  });
+  return candidates;
 }
 
 /** 判断这个 tag 是不是声优（用 /cv/ 页的名单来判定，最准） */
@@ -1306,7 +1276,7 @@ async function fetchCvIndex() {
   for (const [slug, info] of map) {
     for (const key of [info.jp, info.en, info.raw]) {
       if (!key) continue;
-      const k = key.toLowerCase().trim();
+      const k = nameKey(key);
       if (k && !byName.has(k)) byName.set(k, slug);
     }
   }
@@ -1315,35 +1285,7 @@ async function fetchCvIndex() {
   return map;
 }
 
-/** 用卡片上的 CV 文本反查声优（返回 {slug, en, jp, label} 或 null） */
-async function lookupCvByName(text, cache) {
-  if (!text) return null;
-  if (!cache.byName) return null;
-  const raw = cleanText(text).toLowerCase().trim();
-  if (!raw) return null;
-
-  // 多个声优用逗号分隔，逐个试
-  const parts = raw.split(/[,、/]/).map((s) => s.trim()).filter(Boolean);
-  // 1) 先查 /cv/ 名单
-  for (const part of parts) {
-    const hit = cache.byName.get(part) || cache.byName.get(part.replace(/^@/, ''));
-    if (hit) {
-      const info = cache.map.get(hit);
-      return { slug: hit, ...info };
-    }
-  }
-
-  // 2) 名单里没有 → 可能是纯日文声优（/cv/ 页只收录有罗马音的），
-  //    直接拿名字当 tag 去试。结果缓存，避免重复请求。
-  for (const part of parts) {
-    if (!cvProbeCache.has(part)) cvProbeCache.set(part, probeCvTag(part));
-    const probe = await cvProbeCache.get(part);
-    if (probe) return probe;
-  }
-  return null;
-}
-
-// 同名声优共享一次探测，也复用已完成的结果。
+// 多个作品里同名声优只探测一次。
 const cvProbeCache = new Map();
 
 /** 用声优名去试 /tag/<name>/，命中且页面确实有作品就认 */
@@ -1370,18 +1312,40 @@ async function probeCvTag(name) {
   }
 }
 
+function indexedActors(card) {
+  const actors = resolveActors(card.cv, card.cvTags, cvIndexCache);
+  for (const actor of actors) {
+    const hit = cvProbeCache.get(actor.jp || actor.en);
+    if (hit?.slug) {
+      actor.slug ||= hit.slug;
+      actor.jp ||= hit.jp;
+    }
+  }
+  return actors;
+}
+
 async function enrichCardActors(cards, batchSize = 4) {
   const pending = cards.filter(({ cv }) => cv);
   if (!pending.length) return [];
   try { await loadCvIndex(); } catch { return []; }
-  const cache = cvIndexCache;
   const matches = [];
   for (let i = 0; i < pending.length; i += batchSize) {
-    const batch = await Promise.all(pending.slice(i, i + batchSize).map(async ({ id, cv }) => {
-      const profile = await lookupCvByName(cv, cache);
-      return profile ? { id, cvJp: profile.jp || '', cvSlug: profile.slug } : null;
+    const batch = await Promise.all(pending.slice(i, i + batchSize).map(async ({ id, cv, cvTags }) => {
+      const actors = indexedActors({ cv, cvTags });
+      for (const actor of actors) {
+        if (actor.slug) continue;
+        const name = actor.jp || actor.en;
+        if (!cvProbeCache.has(name)) cvProbeCache.set(name, probeCvTag(name));
+        const hit = await cvProbeCache.get(name);
+        if (hit) {
+          cvProbeCache.set(name, hit);
+          actor.slug = hit.slug;
+          actor.jp ||= hit.jp;
+        }
+      }
+      return { id, cvList: actors };
     }));
-    matches.push(...batch.filter(Boolean));
+    matches.push(...batch);
   }
   return matches;
 }
@@ -1413,29 +1377,40 @@ ipcMain.handle('site:cvInfo', async (_e, slug) => {
 });
 
 ipcMain.handle('site:browse', async (_e, { kind = 'home', slug = '', tag = '', query = '', page = 1, deferActors = false, includeCategories = false } = {}) => {
-  let url;
-  const p = Math.max(1, parseInt(page, 10) || 1);
+  const workPage = require('./work-pages');
+  const requested = Math.max(1, parseInt(page, 10) || 1);
+  let base;
   if (query) {
-    url = `${SITE}/search/${encodeURIComponent(query)}/` + (p > 1 ? `page/${p}/` : '');
+    base = `${SITE}/search/${encodeURIComponent(query)}/`;
   } else if (kind === 'category' && slug) {
-    url = `${SITE}/category/${slug}/` + (p > 1 ? `page/${p}/` : '');
+    base = `${SITE}/category/${slug}/`;
   } else if (kind === 'cv' && tag) {
     // 声优页面就是 tag 页，默认按最新发布排序
     // slug 可能是日文原名，需要编码；站点对带 ? 的 URL 会 403，所以不用 orderby 参数
     const enc = encodeURIComponent(decodeURIComponent(String(tag))).replace(/%2F/gi, '/');
-    url = `${SITE}/tag/${enc}/` + (p > 1 ? `page/${p}/` : '');
+    base = `${SITE}/tag/${enc}/`;
   } else if (kind === 'tag' && tag) {
-    url = `${SITE}/tag/${tag}/` + (p > 1 ? `page/${p}/` : '');
+    base = `${SITE}/tag/${tag}/`;
   } else {
-    url = SITE + '/' + (p > 1 ? `page/${p}/` : '');
+    base = SITE + '/';
   }
-  const $ = url === SITE + '/'
-    ? await loadHomeDocument()
-    : loadHtml(await fetchWithRetry(url, { referer: SITE + '/' }));
-  const cards = parseCards($);
-  const data = { cards, ...parsePagination($, url) };
-  if (includeCategories && url === SITE + '/') data.categories = parseCategories($);
-  if (!deferActors) {
+  const browsing = workPage(requested, async (p) => {
+    const url = base + (p > 1 ? `page/${p}/` : '');
+    const $ = url === SITE + '/' ? await loadHomeDocument()
+      : loadHtml(await fetchWithRetry(url, { referer: SITE + '/' }));
+    const result = { url, cards: parseCards($), ...parsePagination($, url) };
+    if (includeCategories && url === SITE + '/') result.categories = parseCategories($);
+    return result;
+  });
+  // Start the index alongside the list, never hold the page for a slow lookup.
+  if (deferActors) void loadCvIndex().catch(() => {});
+  const data = await browsing;
+  const { cards, url } = data;
+  if (deferActors) {
+    for (const card of cards) {
+      if (card.cv) card.cvList = indexedActors(card);
+    }
+  } else {
     const matches = new Map((await enrichCardActors(cards)).map((match) => [match.id, match]));
     cards.forEach((card) => Object.assign(card, matches.get(card.id)));
   }
@@ -1664,6 +1639,20 @@ function createWindow() {
     if (!mainWindow.isVisible()) showTimer = setTimeout(showMainWindow, 300);
   });
   mainWindow.setMenuBarVisibility(false);
+  mainWindow.webContents.on('context-menu', (_, { isEditable, editFlags: f }) => {
+    if (!isEditable) return;
+    Menu.buildFromTemplate([
+      { role: 'undo', label: '撤销', enabled: f.canUndo },
+      { role: 'redo', label: '重做', enabled: f.canRedo },
+      { type: 'separator' },
+      { role: 'cut', label: '剪切', enabled: f.canCut },
+      { role: 'copy', label: '复制', enabled: f.canCopy },
+      { role: 'paste', label: '粘贴', enabled: f.canPaste },
+      { role: 'delete', label: '删除', enabled: f.canDelete },
+      { type: 'separator' },
+      { role: 'selectAll', label: '全选', enabled: f.canSelectAll }
+    ]).popup({ window: mainWindow });
+  });
   mainWindow.loadFile(MAIN_PAGE);
 
   // ⚠️ 不要给主窗口 / 默认 session 套 UA 伪装 —— 实测会导致 Cloudflare 无限挑战。

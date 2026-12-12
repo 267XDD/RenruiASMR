@@ -1,0 +1,38 @@
+name: Windows portable release
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  portable:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify version and build
+        shell: pwsh
+        run: |
+          if ('v' + (Get-Content package.json -Raw | ConvertFrom-Json).version -ne $env:GITHUB_REF_NAME) { throw 'Version mismatch' }
+          npm ci
+          if ($LASTEXITCODE) { throw 'Dependency installation failed' }
+          npm run test:works
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          npm install --prefix "$env:RUNNER_TEMP/ff" --no-save --ignore-scripts @ffmpeg-installer/win32-x64@4.1.0
+          if ($LASTEXITCODE) { throw 'FFmpeg installation failed' }
+          New-Item -ItemType Directory -Force vendor/ffmpeg | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/ff/node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe" vendor/ffmpeg/ffmpeg.exe
+          npm run pack
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+          if (!(Test-Path 'dist/RenruiASMR-win32-x64/resources/ffmpeg/ffmpeg.exe.gz')) { throw 'Missing FFmpeg' }
+          tar -a -cf RenruiASMR-win32-x64.zip -C dist RenruiASMR-win32-x64
+      - name: Publish portable archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME RenruiASMR-win32-x64.zip --verify-tag --title "RenruiASMR $env:GITHUB_REF_NAME" --generate-notes

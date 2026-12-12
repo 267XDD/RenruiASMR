@@ -38,6 +38,7 @@ contextBridge.exposeInMainWorld('api', {
   listLocalAudio: () => invoke('library:list'),
   openLocalAudio: (root, relativePath, action) => invoke('library:open', root, relativePath, action),
   localCover: (root, relativePath) => invoke('library:cover', root, relativePath),
+  localActors: (root, relativePath) => invoke('library:actors', root, relativePath),
   downloadHistory: () => invoke('history:list'),
   revealHistory: (id) => invoke('history:reveal', id),
   onHistoryChanged: (cb) => {
