@@ -14,29 +14,39 @@ jobs:
       RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.0' }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
           fetch-depth: 0
       - name: Build the tagged source
         run: git switch --detach "refs/tags/$env:RELEASE_TAG"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - name: Verify version and build
-        shell: pwsh
+      - name: Install dependencies for tagged source
         run: |
           if ('v' + (Get-Content package.json -Raw | ConvertFrom-Json).version -ne $env:RELEASE_TAG) { throw 'Version mismatch' }
-          npm ci
-          if ($LASTEXITCODE) { throw 'Dependency installation failed' }
-          npm run test:works
-          if ($LASTEXITCODE) { throw 'Tests failed' }
-          npm install --prefix "$env:RUNNER_TEMP/ff" --no-save --ignore-scripts @ffmpeg-installer/win32-x64@4.1.0
-          if ($LASTEXITCODE) { throw 'FFmpeg installation failed' }
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test work pages and library
+        run: npm run test:works
+      - name: Prepare Windows FFmpeg
+        run: |
+          $ff = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/ff"
+          npm pack '@ffmpeg-installer/win32-x64@4.1.0' --pack-destination $ff.FullName
+          if ($LASTEXITCODE) { throw 'FFmpeg package unavailable' }
+          $archive = Get-ChildItem $ff.FullName -Filter '*.tgz' | Select-Object -First 1
+          tar -xf $archive.FullName -C $ff.FullName package/ffmpeg.exe
           New-Item -ItemType Directory -Force vendor/ffmpeg | Out-Null
-          Copy-Item "$env:RUNNER_TEMP/ff/node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe" vendor/ffmpeg/ffmpeg.exe
-          npm run pack
-          if ($LASTEXITCODE) { throw 'Packaging failed' }
+          Copy-Item "$env:RUNNER_TEMP/ff/package/ffmpeg.exe" vendor/ffmpeg/ffmpeg.exe
+      - name: Build portable application
+        run: |
+          $out = npm run pack 2>&1
+          if ($LASTEXITCODE) {
+            $out | Select-Object -Last 5 | ForEach-Object { Write-Output "::error::$_" }
+            exit 1
+          }
+      - name: Archive and verify
+        run: |
           if (!(Test-Path 'dist/RenruiASMR-win32-x64/resources/ffmpeg/ffmpeg.exe.gz')) { throw 'Missing FFmpeg' }
           tar -a -cf RenruiASMR-win32-x64.zip -C dist RenruiASMR-win32-x64
       - name: Publish portable archive
