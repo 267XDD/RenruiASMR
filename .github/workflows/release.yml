@@ -47,8 +47,13 @@ jobs:
           }
       - name: Archive and verify
         run: |
-          if (!(Test-Path 'dist/RenruiASMR-win32-x64/resources/ffmpeg/ffmpeg.exe.gz')) { throw 'Missing FFmpeg' }
-          tar -a -cf RenruiASMR-win32-x64.zip -C dist RenruiASMR-win32-x64
+          $folder = Join-Path $PWD 'dist/RenruiASMR-win32-x64'
+          $zip = Join-Path $PWD 'RenruiASMR-win32-x64.zip'
+          foreach ($item in 'RenruiASMR.exe','resources/app.asar','resources/ffmpeg/ffmpeg.exe.gz') {
+            if (!(Test-Path (Join-Path $folder $item))) { Write-Output "::error::Missing $item"; exit 1 }
+          }
+          [IO.Compression.ZipFile]::CreateFromDirectory($folder, $zip, 'Fastest', $true)
+          if ((Get-Item $zip).Length -lt 100MB) { throw 'Incomplete archive' }
       - name: Publish portable archive
         env:
           GH_TOKEN: ${{ github.token }}
