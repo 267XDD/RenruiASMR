@@ -41,7 +41,7 @@ if (process.platform === 'win32') app.setAppUserModelId('com.japaneseasmr.downlo
 const DEFAULTS = {
   downloadDir: path.join(app.getPath('downloads'), 'JapaneseASMR'),
   format: 'm4a',              // m4a | mp3
-  concurrency: 8,             // 同时下载的分片数
+  concurrency: 12,            // 同时下载的分片数
   embedCover: true,
   theme: 'dark',
   ffmpegPath: '',
@@ -73,6 +73,8 @@ function loadConfig() {
   try {
     const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     config = { ...DEFAULTS, ...raw };
+    if (raw.concurrency === 8 && !raw.concurrencyUpdated) config.concurrency = DEFAULTS.concurrency;
+    config.concurrencyUpdated = true;
   } catch {
     config = { ...DEFAULTS };
   }
@@ -690,7 +692,7 @@ function newTask(info, opts = {}) {
     info,
     dir,
     format,
-    concurrency: Math.max(1, Math.min(24, parseInt(opts.concurrency || config.concurrency, 10) || 8)),
+    concurrency: Math.max(1, Math.min(24, parseInt(opts.concurrency || config.concurrency, 10) || DEFAULTS.concurrency)),
     segments: [],
     total: 0,
     done: 0,
@@ -716,6 +718,7 @@ async function downloadSegments(task) {
   const { segments, concurrency } = task;
   const tmp = task.tmpDir;
   await fsp.mkdir(tmp, { recursive: true });
+  const existingParts = new Set(await fsp.readdir(tmp));
 
   let index = 0;
   let lastTick = Date.now();
@@ -751,8 +754,9 @@ async function downloadSegments(task) {
       const i = index++;
       if (i >= segments.length) return;
       const seg = segments[i];
-      const file = path.join(tmp, String(i).padStart(5, '0') + '.part');
-      if (await exists(file)) {
+      const name = String(i).padStart(5, '0') + '.part';
+      const file = path.join(tmp, name);
+      if (existingParts.has(name)) {
         const st = await fsp.stat(file);
         if (st.size > 0) { task.done++; task.bytes += st.size; continue; }
       }
@@ -1144,6 +1148,7 @@ ipcMain.handle('library:cover', async (event, root, relativePath) => {
 ipcMain.handle('config:set', async (_e, patch) => {
   const before = { ...config };
   config = { ...config, ...patch };
+  if (Object.hasOwn(patch, 'concurrency')) config.concurrencyUpdated = true;
   if (patch.downloadDir) {
     try { await fsp.mkdir(config.downloadDir, { recursive: true }); } catch (e) { throw new Error('无法创建下载目录：' + e.message); }
   }

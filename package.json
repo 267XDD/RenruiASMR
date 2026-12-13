@@ -1,7 +1,7 @@
 ﻿{
   "name": "renrui-asmr",
   "productName": "RenruiASMR",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "人瑞ASMR — japaneseasmr.com 桌面音频下载器",
   "main": "electron/main.js",

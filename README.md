@@ -1,4 +1,4 @@
-# 人瑞 ASMR · RenruiASMR 1.2.0
+# 人瑞 ASMR · RenruiASMR 1.2.1
 
 Windows x64 桌面音频下载器。用中文界面浏览 JapaneseASMR、试听作品并保存音频，也可以直接管理已有的本地音频。
 

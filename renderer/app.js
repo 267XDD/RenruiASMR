@@ -15,6 +15,7 @@ const state = {
   tagsLoaded: false,
   cvList: [],
   cvLoaded: false,
+  cvScrollTop: 0,
   view: 'home',
   tasks: new Map(),
   detail: null,
@@ -285,6 +286,11 @@ const io = new IntersectionObserver((entries) => {
 /* ---------------- 视图切换 ---------------- */
 
 function setView(name) {
+  const content = $('#content');
+  if (state.view === 'cv' && name !== 'cv') state.cvScrollTop = content.scrollTop;
+  const scrollTop = name === 'cv'
+    ? (state.view === 'cv' ? content.scrollTop : state.cvScrollTop)
+    : 0;
   state.view = name;
   $$('.nav-item').forEach((b) => {
     const active = b.dataset.view === name;
@@ -297,7 +303,7 @@ function setView(name) {
     library: 'view-library', downloads: 'view-downloads', settings: 'view-settings', search: 'view-search'
   };
   for (const [k, id] of Object.entries(map)) $('#' + id).hidden = k !== name;
-  $('#content').scrollTo({ top: 0, behavior: 'instant' });
+  content.scrollTo({ top: scrollTop, behavior: 'instant' });
   if (name === 'home') scheduleHomeActors();
   if (name === 'library') void loadLibrary();
   if (name === 'downloads') {
@@ -1172,7 +1178,7 @@ function openDownloadModal(post) {
   $('#dlDir').value = $('#dlDir').title = state.config.downloadDir;
   const fmt = state.config.format || 'm4a';
   $$('input[name="dlfmt"]').forEach((r) => { r.checked = r.value === fmt; });
-  $('#dlConc').value = state.config.concurrency || 8;
+  $('#dlConc').value = state.config.concurrency;
   $('#dlConcOut').textContent = $('#dlConc').value;
   modal.showModal();
 }
@@ -1198,7 +1204,7 @@ async function startDownload() {
   if (!post || button.disabled) return;
   const dir = $('#dlDir').value || state.config.downloadDir;
   const format = ($('input[name="dlfmt"]:checked') || {}).value || 'm4a';
-  const concurrency = +$('#dlConc').value || 8;
+  const concurrency = +$('#dlConc').value;
   $('.modal-body', modal).setAttribute('aria-busy', 'true');
   button.textContent = '正在加入…';
   $$('button, input', modal).forEach((control) => { control.disabled = true; });
@@ -1459,7 +1465,7 @@ async function fillSettings() {
   $('#setDir').value = $('#setDir').title = c.downloadDir;
   $$('input[name="fmt"]').forEach((r) => { r.checked = r.value === c.format; });
   $('#setCover').checked = c.embedCover !== false;
-  $('#setConc').value = c.concurrency || 8;
+  $('#setConc').value = c.concurrency;
   $('#setConcOut').textContent = $('#setConc').value;
   const proxyAuto = c.proxy === 'auto' || !c.proxy;
   const custom = !proxyAuto && c.proxy !== 'off';
