@@ -1,9 +1,12 @@
 'use strict';
 
-/* global Hls */
+/* global Hls, tagDirectory, browseFilters, searchAssist, displayActorName */
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const TAGS_PER_PAGE = 24;
+const CV_PER_PAGE = 36;
+const WORKS_PER_PAGE = 16;
 
 const state = {
   config: null,
@@ -11,10 +14,19 @@ const state = {
   catLoading: false,
   catRetry: 0,
   tags: [],
+  tagSourcesReady: false,
   tagsLoading: false,
   tagsLoaded: false,
+  tagGroup: 'preferences',
+  tagLimit: TAGS_PER_PAGE,
+  tagSelection: new Map(),
+  tagActorAge: 'all',
+  tagActorLimit: CV_PER_PAGE,
   cvList: [],
   cvLoaded: false,
+  cvAge: 'all',
+  cvWorkAge: '',
+  cvLimit: CV_PER_PAGE,
   cvScrollTop: 0,
   view: 'home',
   tasks: new Map(),
@@ -24,10 +36,11 @@ const state = {
   audio: null,
   searchQuery: '',
   pages: { home: 1, cat: 1, cv: 1, tag: 1, search: 1 },
-  current: { catSlug: '', cvSlug: '', cvOrder: '', tagSlug: '' }
+  current: { catSlug: '', cvSlug: '', cvOrder: '' }
 };
 
 const imgCache = new Map();
+const imgPending = new Map();
 const IMAGE_CACHE_LIMIT = 8 * 1024 * 1024;
 let imageCacheBytes = 0;
 const gridRequests = new WeakMap();
@@ -60,7 +73,7 @@ const SITE_STATE_TEXT = {
   error: '异常'
 };
 
-function fmtDuration(sec) {
+function fmtClearanceDuration(sec) {
   if (!sec || sec <= 0) return '已过期';
   if (sec < 90) return `${sec} 秒`;
   if (sec < 5400) return `${Math.round(sec / 60)} 分钟`;
@@ -96,7 +109,7 @@ function renderSiteReport(report) {
     badge('耗时', `${report.latencyMs} ms`),
     badge('首页状态', report.status ? `HTTP ${report.status}` : '未取到'),
     badge('Cookie', report.cookies?.length ? report.cookies.join(', ') : '（空）'),
-    badge('cf_clearance', report.clearanceExpiresIn ? `剩余 ${fmtDuration(report.clearanceExpiresIn)}` : '无'),
+    badge('cf_clearance', report.clearanceExpiresIn ? `剩余 ${fmtClearanceDuration(report.clearanceExpiresIn)}` : '无'),
     badge('内核', sec.chrome ? `Chromium ${sec.chrome}` : '未知', sec.kernelOutdated ? 'err' : ''),
     sec.kernelOutdated ? badge('警告', '内核过旧，Cloudflare 会持续挑战，请升级 Electron', 'err') : '',
     sec.lastError ? badge('错误', sec.lastError, 'warn') : '',
@@ -229,6 +242,34 @@ async function copyText(text) {
 
 /* ---------------- 图片（带 base64 回退） ---------------- */
 
+function fetchImageCached(url, referer) {
+  const hit = imgCache.get(url);
+  if (hit) {
+    imgCache.delete(url);
+    imgCache.set(url, hit);
+    return Promise.resolve(hit);
+  }
+  if (imgPending.has(url)) return imgPending.get(url);
+  const req = window.api.image(url, referer).then((b64) => {
+    if (b64 && b64.length <= IMAGE_CACHE_LIMIT) {
+      imageCacheBytes -= imgCache.get(url)?.length || 0;
+      imgCache.delete(url);
+      imgCache.set(url, b64);
+      imageCacheBytes += b64.length;
+      while (imageCacheBytes > IMAGE_CACHE_LIMIT || imgCache.size > 80) {
+        const oldest = imgCache.keys().next().value;
+        imageCacheBytes -= imgCache.get(oldest).length;
+        imgCache.delete(oldest);
+      }
+    }
+    return b64;
+  }).finally(() => {
+    if (imgPending.get(url) === req) imgPending.delete(url);
+  });
+  imgPending.set(url, req);
+  return req;
+}
+
 function loadImage(imgEl, url, referer) {
   const frame = imgEl.parentElement;
   const fail = () => {
@@ -242,31 +283,22 @@ function loadImage(imgEl, url, referer) {
     frame?.classList.add('ready');
     imgEl.onload = imgEl.onerror = null;
   };
+  const cached = imgCache.get(url);
+  if (cached) {
+    imgCache.delete(url);
+    imgCache.set(url, cached);
+    imgEl.onerror = fail;
+    imgEl.src = cached;
+    return;
+  }
   imgEl.onerror = async () => {
     if (!imgEl.isConnected) { fail(); return; }
     imgEl.onerror = fail;
-    // CDN 需要 Referer，退回主进程取图
+    // CDN 需要 Referer，退回主进程取图（同 URL 在途去重）
     try {
-      let b64 = imgCache.get(url);
-      if (!b64) {
-        b64 = await window.api.image(url, referer);
-        if (!imgEl.isConnected) return;
-        if (b64.length <= IMAGE_CACHE_LIMIT) {
-          imageCacheBytes -= imgCache.get(url)?.length || 0;
-          imgCache.delete(url);
-          imgCache.set(url, b64);
-          imageCacheBytes += b64.length;
-          while (imageCacheBytes > IMAGE_CACHE_LIMIT || imgCache.size > 80) {
-            const oldest = imgCache.keys().next().value;
-            imageCacheBytes -= imgCache.get(oldest).length;
-            imgCache.delete(oldest);
-          }
-        }
-      } else {
-        imgCache.delete(url);
-        imgCache.set(url, b64);
-      }
-      if (imgEl.isConnected) imgEl.src = b64;
+      const b64 = await fetchImageCached(url, referer);
+      if (imgEl.isConnected && b64) imgEl.src = b64;
+      else if (imgEl.isConnected) fail();
     } catch {
       fail();
     }
@@ -314,8 +346,17 @@ function setView(name) {
     fillSettings();
     void refreshSiteStatus();
   }
-  if (name === 'cv' && !state.cvLoaded) loadCvList();
-  if (name === 'tags' && !state.tagsLoaded) loadTags();
+  if (name === 'cv') {
+    if (!state.cvLoaded || !cvRatings) void loadCvList();
+    else { renderCvList(); startCvRatingScan(); }
+  }
+  if (name === 'tags') {
+    if (!state.tagsLoaded) void loadTags();
+    if (!$('#tagActorPicker').hidden) {
+      renderTagActors();
+      startCvRatingScan();
+    }
+  }
   // 首页更新也会填充分类。单独打开分类页时允许主动补载。
   if (name === 'categories' && !state.categories.length && !state.catLoading) loadCategories();
 }
@@ -323,10 +364,10 @@ function setView(name) {
 /* ---------------- 作品卡片 ---------------- */
 
 function actorLinks(actors, className) {
-  // Cached and indexed names may still include closing punctuation from the title.
+  // Also clean names already saved in older browser caches.
   const names = new Map();
   for (const actor of actors || []) {
-    const jp = (actor.jp || '').replace(/^[\s【\[「『［]+/, '').split(/[】\]」』］]/, 1)[0].trim();
+    const jp = displayActorName(actor.jp);
     if (jp && !names.get(jp)) names.set(jp, actor.slug);
   }
   return [...names].map(([jp, slug]) => {
@@ -353,7 +394,7 @@ function cardHtml(card, ref) {
       <div class="card-thumb${card.img ? '' : ' ready'}">
         <div class="ph"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="m4 15 4.5-4.5L12 14l2.5-2.5L20 17"/><circle cx="8.5" cy="8.5" r="1.3"/></svg></div>
         ${card.img ? `<img class="lazy-img" alt="" data-src="${esc(card.img)}" data-ref="${esc(ref)}">` : ''}
-        ${grade ? `<span class="card-badge ${gradeClass}">${esc(grade)}</span>` : ''}
+        ${grade ? `<span class="card-badge ${gradeClass}">${esc(tagDirectory.label(grade))}</span>` : ''}
         <div class="card-actions">
           <button class="quick-dl" title="下载音频" data-quick="${esc(card.link)}">
             <svg viewBox="0 0 24 24" style="width:16px;height:16px;stroke-width:2.2"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 18h14"/></svg>
@@ -376,6 +417,8 @@ function renderCards(container, cards, ref, emptyText = '没有找到作品') {
     container.innerHTML = `<div class="err-row">${esc(emptyText)}</div>`;
     return;
   }
+  rememberSearchWorks(cards);
+  const byLink = new Map(cards.map((c) => [c.link, c]));
   container.innerHTML = cards.map((c) => cardHtml(c, ref)).join('');
   $$('img.lazy-img', container).forEach((img) => io.observe(img));
 
@@ -395,7 +438,7 @@ function renderCards(container, cards, ref, emptyText = '没有找到作品') {
         return;
       }
       $('.card-open', el).focus({ preventScroll: true });
-      openDetail(el.dataset.link);
+      openDetail(el.dataset.link, byLink.get(el.dataset.link));
     });
   });
 }
@@ -414,9 +457,10 @@ function renderSkeleton(container, n = 12) {
 
 /* ---------------- 分页 ---------------- */
 
-function renderPager(container, { currentPage, maxPage }) {
+function renderPager(container, { currentPage, maxPage }, showTotal = true) {
   if (maxPage <= 1) { container.innerHTML = ''; return; }
-  const pages = new Set([1, maxPage, currentPage, currentPage - 1, currentPage + 1]);
+  const pages = new Set([1, currentPage, currentPage - 1, currentPage + 1]);
+  if (showTotal) pages.add(maxPage);
   const list = [...pages].filter((p) => p >= 1 && p <= maxPage).sort((a, b) => a - b);
   let html = `<button data-pg="${currentPage - 1}" ${currentPage <= 1 ? 'disabled' : ''}>上一页</button>`;
   let prev = 0;
@@ -426,7 +470,7 @@ function renderPager(container, { currentPage, maxPage }) {
     prev = p;
   }
   html += `<button data-pg="${currentPage + 1}" ${currentPage >= maxPage ? 'disabled' : ''}>下一页</button>`;
-  html += `<span class="pg-info">共 ${maxPage} 页</span>`;
+  if (showTotal) html += `<span class="pg-info">共 ${maxPage} 页</span>`;
   container.innerHTML = html;
 }
 
@@ -537,7 +581,7 @@ function queueHomeActors(data, isCurrent) {
   scheduleHomeActors();
 }
 
-async function loadHome(page = 1, { startup = false } = {}) {
+async function loadHome(page = 1, { startup = false, refresh = false } = {}) {
   clearTimeout(homeActorTimer);
   pendingHomeActors = null;
   const grid = $('#homeGrid');
@@ -547,7 +591,7 @@ async function loadHome(page = 1, { startup = false } = {}) {
   const proxySettings = $('#homeProxySettings');
   verify.hidden = true;
   proxySettings.hidden = true;
-  verify.onclick = () => verifySite(() => loadHome(page));
+  verify.onclick = () => verifySite(() => loadHome(page, { refresh: true }));
   proxySettings.onclick = () => setView('settings');
   sub.removeAttribute('title');
   if (state.view === 'home') $('#content').scrollTo({ top: 0, behavior: 'instant' });
@@ -560,7 +604,7 @@ async function loadHome(page = 1, { startup = false } = {}) {
     if (state.pages.home !== 1 || !$('.card-open', grid)) renderHomePage(cached);
     grid.removeAttribute('aria-busy');
     const age = Date.now() - cached.savedAt;
-    if (startup && age >= 0 && age < HOME_CACHE_FRESH_MS) {
+    if (startup && !refresh && age >= 0 && age < HOME_CACHE_FRESH_MS) {
       sub.textContent = `第 ${cached.currentPage} 页 · 共 ${cached.maxPage} 页`;
       queueHomeActors(cached, isCurrent);
       return;
@@ -576,7 +620,7 @@ async function loadHome(page = 1, { startup = false } = {}) {
       if (!isCurrent()) return;
     }
     const { categories, ...data } = await window.api.browse({
-      kind: 'home', page, deferActors: true, includeCategories: page === 1
+      kind: 'home', page, deferActors: true, includeCategories: page === 1, refresh
     });
     if (!isCurrent()) return;
     acceptCategories(categories);
@@ -644,7 +688,7 @@ function renderCategories() {
   sidebar.innerHTML = `<div class="sidebar-title">分级</div>` + top.map((c) => `
     <button class="cat-item" data-cat="${esc(c.slug)}">
       <i class="cat-dot" style="background:var(${Object.hasOwn(colors, c.slug) ? colors[c.slug] : '--placeholder'})"></i>
-      <span>${esc(c.label)}</span>
+      <span>${esc(tagDirectory.label(c.raw || c.label, c.slug))}</span>
     </button>`).join('');
   $$('#catList .cat-item').forEach((b) => b.addEventListener('click', () => {
     setView('categories');
@@ -654,7 +698,7 @@ function renderCategories() {
   const cards = $('#categoryCards');
   cards.innerHTML = state.categories.map((c) => `
     <button class="cat-card" data-cat="${esc(c.slug)}">
-      <b>${esc(c.label)}</b>
+      <b>${esc(tagDirectory.label(c.raw || c.label, c.slug))}</b>
       <small>${esc(c.raw && c.raw !== c.label ? c.raw : '浏览该分类')}</small>
     </button>`).join('');
   $$('#categoryCards .cat-card').forEach((b) => b.addEventListener('click', () => openCategory(b.dataset.cat)));
@@ -692,18 +736,18 @@ async function loadCategories() {
   renderCategories();
 }
 
-async function openCategory(slug, page = 1) {
+async function openCategory(slug, page = 1, { refresh = false } = {}) {
   state.current.catSlug = slug;
   const cat = state.categories.find((c) => c.slug === slug);
   const grid = $('#catGrid');
   const pager = $('#catPager');
   $('#catSubHead').hidden = false;
-  $('#catSubTitle').textContent = cat ? cat.label : slug;
+  $('#catSubTitle').textContent = tagDirectory.label(cat?.raw || cat?.label, slug);
   $('#catSubDesc').textContent = '点击卡片查看详情与音频预览';
   const isCurrent = startGridRequest(grid, pager, 8);
   if (state.view === 'categories') $('#catSubHead').scrollIntoView({ block: 'start' });
   try {
-    const data = await window.api.browse({ kind: 'category', slug, page });
+    const data = await window.api.browse({ kind: 'category', slug, page, refresh });
     if (!isCurrent()) return;
     state.pages.cat = data.currentPage || page;
     renderCards(grid, data.cards, 'https://japaneseasmr.com/');
@@ -719,106 +763,442 @@ async function openCategory(slug, page = 1) {
 
 /* ---------------- 标签 ---------------- */
 
-async function loadTags() {
+async function loadTags({ refresh = false } = {}) {
   if (state.tagsLoading) return;
   state.tagsLoading = true;
-  const cloud = $('#tagCloud');
-  cloud.innerHTML = `<div class="loading-row"><span class="spinner"></span>加载标签…</div>`;
+  const cached = readListCache().tags;
+  if (!state.tagsLoaded) setTagCatalog(Array.isArray(cached) ? cached : [], Array.isArray(cached));
+  setTagCatalogStatus('正在匹配 JapaneseASMR 标签…');
   try {
-    state.tags = await window.api.tags();
-    state.tagsLoaded = true;
+    const tags = await window.api.tags({ refresh });
+    if (!tags.length) throw new Error('站点没有返回标签目录');
+    setTagCatalog(tags, true);
+    writeListCache({ tags });
+    setTagCatalogStatus('');
   } catch (e) {
-    state.tagsLoaded = false;
-    renderLoadError(cloud, '标签加载失败', e, loadTags);
-    return;
+    const shown = state.tagSourcesReady ? '保留已缓存的筛选入口' : '仍可浏览 DLsite 分类';
+    setTagCatalogStatus(`站点标签同步失败，${shown}：${errorMessage(e)}`, loadTags);
   } finally {
     state.tagsLoading = false;
   }
-  $('#tagCount').textContent = state.tags.length;
-  cloud.innerHTML = state.tags.map((t) => `<button class="tag-chip${t.slug === state.current.tagSlug ? ' active' : ''}" data-tag="${esc(t.slug)}">${esc(t.label)}</button>`).join('');
-  $$('.tag-chip', cloud).forEach((b) => b.addEventListener('click', () => openTag(b.dataset.tag)));
 }
 
-async function openTag(slug, page = 1) {
-  state.current.tagSlug = slug;
-  const tag = state.tags.find((t) => t.slug === slug);
+function setTagCatalog(tags, sourcesReady) {
+  state.tags = tagDirectory.build(tags, { reference: true });
+  state.tagsLoaded = true;
+  state.tagSourcesReady = sourcesReady;
+  const groups = tagDirectory.groups.filter(([id]) => state.tags.some((entry) => entry.group === id));
+  if (!groups.some(([id]) => id === state.tagGroup)) state.tagGroup = groups[0]?.[0] || 'other';
+  $('#tagGroups').innerHTML = groups.map(([id, label]) =>
+    `<button type="button" data-group="${id}" aria-pressed="false">${label}</button>`).join('');
+  $('#tagBrowserHead').hidden = false;
+  renderTags();
+}
+
+function setTagCatalogStatus(message, retry) {
+  const hint = $('#tagCatalogHint');
+  hint.textContent = message;
+  hint.hidden = !message;
+  if (retry) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn ghost small';
+    button.textContent = '重试';
+    button.onclick = retry;
+    hint.append(' ', button);
+  }
+}
+
+function renderTags({ append = false } = {}) {
+  if (!state.tagsLoaded) return;
+  const query = $('#tagFilter').value.trim();
+  const entries = (query ? tagDirectory.search(state.tags, query)
+    : state.tags.filter((entry) => entry.group === state.tagGroup)).sort(tagDirectory.sortAvailable);
+  $('#tagGroupTitle').textContent = query ? '搜索结果'
+    : tagDirectory.groups.find(([id]) => id === state.tagGroup)[1];
+  const available = entries.filter((entry) => entry.sources.length).length;
+  $('#tagCount').textContent = `${entries.length} 个标签${state.tagSourcesReady ? ` · ${available} 个可筛选` : ''}`;
+  $$('#tagGroups button').forEach((button) => {
+    button.setAttribute('aria-pressed', String(!query && button.dataset.group === state.tagGroup));
+  });
+  const cloud = $('#tagCloud');
+  const start = append ? cloud.childElementCount : 0;
+  const visible = entries.slice(start, state.tagLimit).map((entry) => {
+    if (!entry.sources.length) {
+      const note = state.tagSourcesReady ? '未匹配到站点标签' : '站点标签尚未同步';
+      return `<span class="tag-chip reference" title="${note}">${esc(entry.label)} <small>${state.tagSourcesReady ? '参考' : '待同步'}</small></span>`;
+    }
+    const original = [...new Set(entry.sources.map((source) => source.label))].join(' / ');
+    return `<button type="button" class="tag-chip" data-tag="${esc(entry.key)}" title="${esc(entry.untranslated ? '站点原文 · ' + original : original)}">${esc(entry.label)}${entry.untranslated ? ' <small>原文</small>' : ''}</button>`;
+  }).join('');
+  if (append) cloud.insertAdjacentHTML('beforeend', visible);
+  else cloud.innerHTML = visible || '<div class="loading-row">没有找到标签</div>';
+  renderTagSelection();
+  const more = $('#btnMoreTags');
+  more.hidden = entries.length <= state.tagLimit;
+  if (append) cloud.children[start]?.focus();
+}
+
+function queryCv(actor, query) {
+  return [actor.jp, actor.en, actor.raw, actor.label, actor.slug]
+    .some((name) => name && browseFilters.canonical(name).normalize('NFKC').includes(query));
+}
+
+const voiceQuery = (selector) => browseFilters.canonical($(selector).value.trim()).normalize('NFKC');
+
+function renderTagSelection() {
+  const selection = state.tagSelection;
+  $$('#tagCloud [data-tag], #tagActorList [data-actor-key]').forEach((button) => {
+    const key = button.dataset.actorKey || `tag:${button.dataset.tag}`;
+    const active = selection.has(key);
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  $('#tagSelectionCount').textContent = selection.size ? `已选 ${selection.size} 个条件` : '还未选择条件';
+  $('#tagSelection').innerHTML = [...selection].map(([key, group]) =>
+    `<button type="button" class="filter-chip" data-remove-filter="${esc(key)}" aria-label="移除 ${esc(group.label)}">${esc(group.label)} <span aria-hidden="true">×</span></button>`).join('');
+  $('#btnClearTags').disabled = $('#btnApplyTags').disabled = !selection.size;
+}
+
+function changeTagSelection(key, group) {
+  if (!group || state.tagSelection.has(key)) state.tagSelection.delete(key);
+  else state.tagSelection.set(key, group);
+  const grid = $('#tagGrid');
+  gridRequests.delete(grid);
+  grid.removeAttribute('aria-busy');
+  $$('img.lazy-img', grid).forEach((img) => io.unobserve(img));
+  grid.replaceChildren();
+  $('#tagPager').replaceChildren();
+  $('#tagSubHead').hidden = true;
+  renderTagSelection();
+}
+
+function renderTagActors() {
+  if ($('#tagActorPicker').hidden || !state.cvLoaded || !cvRatings) return;
+  const age = state.tagActorAge, limit = state.tagActorLimit;
+  const query = voiceQuery('#tagActorSearch');
+  const actors = voiceDirectoryResults(age, query);
+  renderVoiceTabs($('#tagActorAgeTabs'), age);
+  renderVoiceIndex(age, actors.length, limit, query, false, $('#tagActorHint'), $('#btnTagActorIndex'));
+  renderVoiceCards($('#tagActorList'), actors, limit, age, (actor) => {
+    const key = creditFilterKey(actor.slug, age);
+    return { active: state.tagSelection.has(key), attrs: ` data-actor-key="${esc(key)}" data-slug="${esc(actor.slug)}" aria-pressed="${state.tagSelection.has(key)}"` };
+  });
+  $('#btnMoreTagActors').hidden = actors.length <= limit;
+}
+
+function creditFilterKey(slug, age) {
+  return `cv:${slug}${age && age !== 'all' ? ':' + age : ''}`;
+}
+
+function creditFilter(actor, age) {
+  age = age === 'all' ? '' : age;
+  return {
+    label: (actor.jp || actor.en || actor.label) + (age ? ` · ${browseFilters.labels[age]}` : ''),
+    sources: [actor], age, credit: true
+  };
+}
+
+const tagResultCache = browseFilters.createTagResultCache({
+  getItem: (key) => localStorage.getItem(key),
+  setItem: (key, value) => localStorage.setItem(key, value)
+});
+let activeTagScan = null;
+
+async function openTagFilters(page = 1, refresh = false) {
+  const groups = [...state.tagSelection.values()];
+  if (!groups.length) return;
+  const key = browseFilters.tagResultKey(groups);
+  if (activeTagScan?.key === key && activeTagScan.isCurrent()) {
+    // The original caller renders any error; repeated clicks join the same scan.
+    return activeTagScan.promise.catch(() => {});
+  }
   $('#tagSubHead').hidden = false;
-  $('#tagSubTitle').textContent = '#' + (tag ? tag.label : slug);
-  $$('.tag-chip').forEach((b) => b.classList.toggle('active', b.dataset.tag === slug));
+  $('#tagSubTitle').textContent = groups.length === 1 ? groups[0].label : '组合筛选结果';
+  $('#tagResultStatus').textContent = '正在查找符合条件的作品…';
   const grid = $('#tagGrid');
   const pager = $('#tagPager');
   const isCurrent = startGridRequest(grid, pager, 8);
   if (state.view === 'tags') $('#tagSubHead').scrollIntoView({ block: 'start' });
   try {
-    const data = await window.api.browse({ kind: 'tag', tag: slug, page });
+    const credit = singleCredit(groups);
+    if (credit?.age) {
+      const scan = { key, isCurrent, promise: null };
+      activeTagScan = scan;
+      scan.promise = showCreditWorks({ slug: credit.sources[0].slug, age: credit.age, isCurrent, grid, pager,
+        page, view: 'tags', refresh, status: $('#tagResultStatus'), title: credit.label });
+      try { await scan.promise; }
+      finally { if (activeTagScan === scan) activeTagScan = null; }
+      return;
+    }
+    if (groups.length === 1 && groups[0].sources.length === 1 && !groups[0].age) {
+      const data = await window.api.browse({ kind: 'tag', tag: groups[0].sources[0].slug, page, archiveOnly: true, refresh });
+      if (!isCurrent()) return;
+      state.pages.tag = data.currentPage || page;
+      $('#tagResultStatus').textContent = groups[0].label;
+      renderCards(grid, data.cards, 'https://japaneseasmr.com/');
+      renderPager(pager, data);
+      $$('button[data-pg]', pager).forEach((button) => button.onclick = () => openTagFilters(+button.dataset.pg));
+      return;
+    }
+    const readSourcePage = (slug, n) => window.api.browse({
+      kind: 'tag', tag: slug, page: n, archiveOnly: true, sourcePages: true, refresh
+    });
+    const emptyText = '没有同时满足这些条件的作品';
+    const title = groups.map((g) => g.label).join(' ＋ ');
+    const cached = refresh ? undefined : tagResultCache.read(key);
+    if (cached) {
+      $('#tagResultStatus').textContent = `共 ${cached.length} 部 · ${title}`;
+      renderTagWorksPage(cached, page, emptyText);
+      return;
+    }
+    const scan = { key, isCurrent, promise: null };
+    activeTagScan = scan;
+    const display = progressiveWorks({ grid, pager, page, emptyText, view: 'tags' });
+    scan.promise = browseFilters.collect(groups, readSourcePage, isCurrent, (done, total, found) => {
+      $('#tagResultStatus').textContent = `正在核对全部作品 · ${done} / ${total} 页`;
+      display(found, false);
+    });
+    let cards;
+    try { cards = await scan.promise; }
+    finally { if (activeTagScan === scan) activeTagScan = null; }
     if (!isCurrent()) return;
-    state.pages.tag = data.currentPage || page;
-    renderCards(grid, data.cards, 'https://japaneseasmr.com/');
-    renderPager(pager, data);
-    $$('button[data-pg]', pager).forEach((b) => b.addEventListener('click', () => openTag(slug, +b.dataset.pg)));
-    if (state.view === 'tags') $('#tagSubHead').scrollIntoView({ block: 'start' });
+    $('#tagResultStatus').textContent = `共 ${cards.length} 部 · ${title}`;
+    display(cards, true);
+    tagResultCache.save(key, cards);
   } catch (e) {
-    if (isCurrent()) renderLoadError(grid, '加载失败', e, () => openTag(slug, page));
+    if (isCurrent()) {
+      $('#tagResultStatus').textContent = '加载失败，结果尚未核对完成';
+      pager.replaceChildren();
+      $$('img.lazy-img', grid).forEach((img) => io.unobserve(img));
+      renderLoadError(grid, '加载失败', e, () => openTagFilters(page, refresh));
+    }
   } finally {
     if (isCurrent()) grid.removeAttribute('aria-busy');
   }
 }
 
+function progressiveWorks({ grid, pager, page, emptyText, view, pendingText }) {
+  const pageKey = view === 'cv' ? 'cv' : 'tag';
+  const subHead = view === 'cv' ? '#cvSubHead' : '#tagSubHead';
+  let renderedPage = 0, renderedSize = -1, pagerState = '';
+  let pending = false;
+  let latestCards, latestComplete;
+  const display = (cards, complete) => {
+    latestCards = cards;
+    latestComplete = complete;
+    // Only the scanned prefix is fixed until the full archive is checked.
+    if (!complete && pendingText && cards.length <= (page - 1) * WORKS_PER_PAGE) {
+      if (!pending) renderCards(grid, [], '', pendingText);
+      pending = true;
+      return;
+    }
+    if (!complete && !cards.length) return;
+    const result = sliceWorks(cards, page);
+    page = result.currentPage;
+    state.pages[pageKey] = page;
+    if (renderedPage !== page || renderedSize !== result.cards.length) {
+      renderCards(grid, result.cards, 'https://japaneseasmr.com/', emptyText);
+      grid.removeAttribute('aria-busy');
+      renderedPage = page;
+      renderedSize = result.cards.length;
+    }
+    const stateKey = `${page}:${result.maxPage}:${complete}`;
+    if (stateKey === pagerState) return;
+    pagerState = stateKey;
+    renderPager(pager, result, complete);
+    $$('button[data-pg]', pager).forEach((button) => button.onclick = () => {
+      page = +button.dataset.pg;
+      display(latestCards, latestComplete);
+      if (state.view === view) $(subHead).scrollIntoView({ block: 'start' });
+    });
+  };
+  return display;
+}
+
+function renderTagWorksPage(cards, page, emptyText) {
+  const result = sliceWorks(cards, page);
+  state.pages.tag = result.currentPage;
+  const pager = $('#tagPager');
+  renderCards($('#tagGrid'), result.cards, 'https://japaneseasmr.com/', emptyText);
+  renderPager(pager, result);
+  $$('button[data-pg]', pager).forEach((button) => button.onclick = () => {
+    renderTagWorksPage(cards, +button.dataset.pg, emptyText);
+    if (state.view === 'tags') $('#tagSubHead').scrollIntoView({ block: 'start' });
+  });
+}
+
+function singleCredit(groups) {
+  const group = groups[0];
+  return groups.length === 1 && group?.credit && group.sources.length === 1 ? group : null;
+}
+
+function sliceWorks(works, page) {
+  const maxPage = Math.max(1, Math.ceil(works.length / WORKS_PER_PAGE));
+  const currentPage = Math.max(1, Math.min(page, maxPage));
+  const start = (currentPage - 1) * WORKS_PER_PAGE;
+  return { cards: works.slice(start, start + WORKS_PER_PAGE), currentPage, maxPage };
+}
+
 /* ---------------- 声优 ---------------- */
+
+let cvListRequest;
+let cvRatings;
+let cvRatingsRequest;
+let cvRatingScan;
+const cvPaused = new Set(), cvRatingErrors = new Map();
+function getCvList(force = false) {
+  if (state.cvLoaded && !force) return Promise.resolve(state.cvList);
+  if (!cvListRequest) cvListRequest = window.api.cvList().then((list) => {
+    state.cvList = list;
+    state.cvLoaded = true;
+    return list;
+  }).finally(() => { cvListRequest = null; });
+  return cvListRequest;
+}
+
+async function getCvRatings() {
+  if (cvRatings) return cvRatings;
+  cvRatingsRequest ||= window.api.cvRatings('read').then((index) => { cvRatings = index; return index; })
+    .finally(() => { cvRatingsRequest = null; });
+  return cvRatingsRequest;
+}
+
+const currentVoiceAge = () => state.view === 'cv' && !state.current.cvSlug ? state.cvAge :
+  state.view === 'tags' && !$('#tagActorPicker').hidden ? state.tagActorAge : '';
+const cvCanScan = (age) => currentVoiceAge() === age &&
+  !!cvRatings?.[age] && !cvRatings[age].complete && !cvPaused.has(age) && !cvRatingErrors.has(age);
+
+function renderActiveVoiceDirectory() {
+  if (state.view === 'cv') renderCvList();
+  if (state.view === 'tags') renderTagActors();
+}
+
+function startCvRatingScan() {
+  const age = currentVoiceAge();
+  if (cvRatingScan || !cvCanScan(age)) return;
+  cvRatingScan = (async () => {
+    while (cvCanScan(age)) {
+      cvRatings[age] = await window.api.cvRatings('advance', age);
+      if (currentVoiceAge() === age) renderActiveVoiceDirectory();
+      // Yield between archive pages so navigation and work requests keep priority.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+  })().catch((error) => cvRatingErrors.set(age, error.message)).finally(() => {
+    cvRatingScan = null;
+    renderActiveVoiceDirectory();
+    startCvRatingScan();
+  });
+}
 
 async function loadCvList(force = false) {
   const grid = $('#cvGrid');
   grid.innerHTML = `<div class="loading-row"><span class="spinner"></span>加载声优列表…</div>`;
   try {
-    if (force || !state.cvList.length) {
-      state.cvList = await window.api.cvList();
-    }
+    await Promise.all([getCvList(force), getCvRatings()]);
   } catch (e) {
     renderLoadError(grid, '声优列表加载失败', e, () => loadCvList(force));
     return;
   }
-  state.cvLoaded = true;
-  $('#cvCount').textContent = state.cvList.length;
   renderCvList();
+  startCvRatingScan();
+}
+
+function voiceDirectoryResults(age, q) {
+  const filtered = q ? state.cvList.filter((actor) => queryCv(actor, q)) : state.cvList;
+  const group = cvRatings?.[age];
+  if (!group) return filtered;
+  const indexed = new Set(group.actors.map(browseFilters.canonical));
+  return filtered.filter((actor) => indexed.has(browseFilters.canonical(actor.slug)));
+}
+
+function renderVoiceTabs(tabs, age) {
+  const subtitles = { all: '按署名查找', sfw: '全年齢', r15: 'R-15', nsfw: 'R-18 / R-18G' };
+  if (!tabs.childElementCount) tabs.innerHTML = Object.entries(browseFilters.labels).map(([key, label]) =>
+    `<button type="button" data-age="${key}"><strong>${label}</strong><small>${subtitles[key]}</small></button>`).join('');
+  for (const tab of tabs.children) tab.setAttribute('aria-pressed', tab.dataset.age === age);
+}
+
+function renderVoiceIndex(age, count, limit, query, hasOpenWorks, hint, button) {
+  const group = cvRatings?.[age];
+  const error = cvRatingErrors.get(age);
+  const paused = cvPaused.has(age) || hasOpenWorks;
+  button.hidden = !group || hasOpenWorks;
+  button.textContent = error ? '重试' : group?.complete ? '更新索引' : paused ? '继续索引' : '暂停索引';
+  const progress = group?.total ? `${group.scanned} / ${group.total} 页` : `${group?.scanned || 0} 页`;
+  hint.textContent = group && !group.complete
+    ? `${error ? '索引中断' : paused ? '索引暂停' : '正在索引'} · 已查 ${progress} · 已找到 ${count} 个${query ? '匹配' : ''}署名`
+    : `显示 ${Math.min(limit, count)} / ${count} 个署名`;
+  hint.title = error || '';
+}
+
+function renderVoiceCards(grid, list, limit, age, cardState) {
+  const group = cvRatings?.[age];
+  const focused = grid.contains(document.activeElement) ? document.activeElement?.dataset.cv : null;
+  let html;
+  if (!list.length) {
+    html = `<div class="err-row">${group && !group.complete
+      ? '已查页面暂无匹配。可切换到「全部署名」直接搜索。' : '没有匹配的声优'}</div>`;
+  } else {
+    html = list.slice(0, limit).map((c) => {
+      const { active, attrs = '' } = cardState(c);
+      return `
+      <button type="button" class="cv-card${active ? ' active' : ''}" data-cv="${esc(c.slug)}"${attrs}>
+        <span class="cv-monogram" aria-hidden="true">${esc([...(c.jp || c.en || c.label || '?')][0].toUpperCase())}</span>
+        <span class="cv-names">
+          <span class="cv-jp"${c.jp ? ' lang="ja"' : ''}>${esc(c.jp || c.en || c.label)}</span>
+          ${c.jp && c.en && c.en !== c.jp ? `<span class="cv-en">${esc(c.en)}</span>` : ''}
+        </span>
+      </button>`;
+    }).join('');
+  }
+  if (grid.innerHTML !== html) {
+    grid.innerHTML = html;
+    if (focused) [...grid.children].find((node) => node.dataset.cv === focused)?.focus({ preventScroll: true });
+  }
 }
 
 function renderCvList() {
-  const grid = $('#cvGrid');
-  const q = ($('#cvFilter').value || '').trim().toLowerCase();
-  const list = q
-    ? state.cvList.filter((c) =>
-      (c.jp || '').toLowerCase().includes(q) ||
-      (c.en || '').toLowerCase().includes(q) ||
-      (c.raw || '').toLowerCase().includes(q))
-    : state.cvList;
-
-  $('#cvHint').textContent = q ? `筛选到 ${list.length} 位` : '';
-
-  if (!list.length) {
-    grid.innerHTML = `<div class="err-row">没有匹配的声优</div>`;
-    return;
-  }
-
-  grid.innerHTML = list.map((c) => `
-    <button type="button" class="cv-card${c.slug === state.current.cvSlug ? ' active' : ''}" data-cv="${esc(c.slug)}">
-      <span class="cv-jp"${c.jp ? ' lang="ja"' : ''}>${esc(c.jp || c.en)}</span>
-      ${c.jp && c.en && c.en !== c.jp ? `<span class="cv-en">${esc(c.en)}</span>` : ''}
-    </button>`).join('');
+  const q = voiceQuery('#cvFilter'), age = state.cvAge, limit = state.cvLimit;
+  const list = voiceDirectoryResults(age, q);
+  renderVoiceTabs($('#cvAgeTabs'), age);
+  renderVoiceIndex(age, list.length, limit, q, !!state.current.cvSlug, $('#cvHint'), $('#btnCvIndex'));
+  renderVoiceCards($('#cvGrid'), list, limit, age, (actor) => ({
+    active: actor.slug === state.current.cvSlug && age === (state.cvWorkAge || 'all')
+  }));
+  $('#btnMoreCv').hidden = list.length <= limit;
 }
 
-async function openCv(slug, page = 1, orderby = '') {
+async function toggleVoiceIndex(age, button) {
+  const group = cvRatings?.[age];
+  if (!group) return;
+  const failed = cvRatingErrors.delete(age);
+  if (group.complete) {
+    button.disabled = true;
+    try { cvRatings[age] = await window.api.cvRatings('reset', age); }
+    catch (error) { cvRatingErrors.set(age, error.message); }
+    finally { button.disabled = false; }
+  } else if (!failed && !cvPaused.delete(age)) {
+    cvPaused.add(age);
+  }
+  renderActiveVoiceDirectory();
+  startCvRatingScan();
+}
+
+async function openCv(slug, page = 1, orderby = '', age = '', refresh = false) {
   state.current.cvSlug = slug;
   state.current.cvOrder = orderby;
+  state.cvWorkAge = age;
   const cv = state.cvList.find((c) => c.slug === slug) || { slug, label: slug, en: slug, jp: '' };
 
   $('#cvSubHead').hidden = false;
   $('#cvSubTitle').textContent = cv.jp || cv.en || slug;
-  $('#cvSubDesc').textContent = cv.jp && cv.en && cv.en !== cv.jp
-    ? `${cv.en} · 该声优的全部作品`
-    : '该声优的全部作品';
+  const desc = [cv.jp && cv.en !== cv.jp ? cv.en : '',
+    age ? `${browseFilters.labels[age]}作品` : '该署名的全部作品'].filter(Boolean).join(' · ');
+  $('#cvSubDesc').textContent = desc;
   $('#btnCvOrder').textContent = orderby === 'oldest' ? '切换为最新发布' : '切换为最早发布';
 
-  $$('.cv-card').forEach((b) => b.classList.toggle('active', b.dataset.cv === slug));
+  if (state.cvLoaded && cvRatings) renderCvList();
 
   const grid = $('#cvPostGrid');
   const pager = $('#cvPager');
@@ -827,61 +1207,139 @@ async function openCv(slug, page = 1, orderby = '') {
 
   try {
     // 站点只提供「最新在前」。要「最早在前」就把各页拉全后整体倒序。
-    if (orderby === 'oldest') {
-      const all = await fetchAllCvPosts(slug);
-      if (!isCurrent()) return;
-      all.reverse();
-      state.cvAllPosts = all;
-      state.pages.cv = Math.max(1, Math.min(page, Math.ceil(all.length / 16)));
-      renderCvPostsPage(state.pages.cv);
+    if (orderby === 'oldest' || age) {
+      await showCreditWorks({ slug, age, orderby, isCurrent, grid, pager, page, view: 'cv', refresh,
+        status: $('#cvSubDesc'), title: desc });
     } else {
-      const data = await window.api.browse({ kind: 'cv', tag: slug, page });
+      const data = await window.api.browse({ kind: 'cv', tag: slug, page, refresh });
       if (!isCurrent()) return;
-      state.cvAllPosts = null;
       state.pages.cv = data.currentPage || page;
-      renderCards(grid, data.cards, 'https://japaneseasmr.com/');
+      renderCards(grid, data.cards, 'https://japaneseasmr.com/', '没有找到作品');
       renderPager(pager, data);
-      $$('button[data-pg]', pager).forEach((b) => b.addEventListener('click', () => openCv(slug, +b.dataset.pg, orderby)));
+      $$('button[data-pg]', pager).forEach((b) => b.addEventListener('click', () => openCv(slug, +b.dataset.pg, orderby, age)));
       if (state.view === 'cv') $('#cvSubHead').scrollIntoView({ block: 'start' });
     }
   } catch (err) {
-    if (isCurrent()) renderLoadError(grid, '加载失败', err, () => openCv(slug, page, orderby));
+    if (isCurrent()) {
+      $('#cvSubDesc').textContent = `${desc} · 加载失败`;
+      pager.replaceChildren();
+      $$('img.lazy-img', grid).forEach((img) => io.unobserve(img));
+      renderLoadError(grid, '加载失败', err, () => openCv(slug, page, orderby, age));
+    }
   } finally {
     if (isCurrent()) grid.removeAttribute('aria-busy');
   }
 }
 
-/** 把某声优的全部作品拉到本地（用于倒序） */
-async function fetchAllCvPosts(slug) {
-  const first = await window.api.browse({ kind: 'cv', tag: slug, page: 1 });
-  const all = [...first.cards];
-  for (let p = 2; p <= Math.min(first.maxPage, 20); p++) {
-    const d = await window.api.browse({ kind: 'cv', tag: slug, page: p });
-    all.push(...d.cards);
-  }
-  return all;
+async function showCreditWorks({ slug, age, orderby, isCurrent, grid, pager, page, view, refresh, status, title }) {
+  const oldest = orderby === 'oldest';
+  const display = progressiveWorks({ grid, pager, page, view,
+    emptyText: age ? '没有符合该分级的作品' : '没有找到作品',
+    pendingText: oldest ? '正在核对全部作品，完成后按最早发布显示。' : '本页暂未找到符合条件的作品，正在自动核对后续页面。' });
+  const all = await fetchAllCvPosts(slug, isCurrent, refresh, ({ done, total, cards }) => {
+    const found = oldest ? [] : browseFilters.filterCreditWorks(cards, age);
+    const detail = `正在核对 ${done} / ${total} 页${found.length ? ` · 已找到 ${found.length} 部` : ''}`;
+    status.textContent = view === 'cv' ? `${title} · ${detail}` : detail;
+    display(found, false);
+  });
+  if (!all || !isCurrent()) return;
+  const cards = browseFilters.filterCreditWorks(all, age, orderby);
+  status.textContent = view === 'cv' ? `${title} · 共 ${cards.length} 部` : `共 ${cards.length} 部 · ${title}`;
+  display(cards, true);
 }
 
-/** 本地分页渲染（倒序模式用） */
-function renderCvPostsPage(page) {
-  const all = state.cvAllPosts || [];
-  const per = 16;
-  const total = Math.max(1, Math.ceil(all.length / per));
-  const slice = all.slice((page - 1) * per, page * per);
-  const grid = $('#cvPostGrid');
-  const pager = $('#cvPager');
-  renderCards(grid, slice, 'https://japaneseasmr.com/');
-  renderPager(pager, { currentPage: page, maxPage: total });
-  $$('button[data-pg]', pager).forEach((b) => b.addEventListener('click', () => {
-    state.pages.cv = +b.dataset.pg;
-    renderCvPostsPage(+b.dataset.pg);
-  }));
-  if (state.view === 'cv') $('#cvSubHead').scrollIntoView({ block: 'start' });
+// Both views share the ordered scan and its full cache; never cache partial lists.
+const creditWorkCache = new Map();
+const creditWorkScans = new Map();
+async function fetchAllCvPosts(slug, isCurrent, refresh, progress) {
+  const key = browseFilters.canonical(slug);
+  if (refresh) creditWorkCache.delete(key);
+  const cached = creditWorkCache.get(key);
+  if (cached && Date.now() < cached.expires) return cached.cards;
+  let scan = creditWorkScans.get(key);
+  if (!scan) {
+    scan = { done: 0, total: 1, cards: [], listeners: new Set(), promise: null };
+    creditWorkScans.set(key, scan);
+    scan.promise = Promise.resolve().then(() => scanCreditArchive(slug, key, scan, refresh))
+      .finally(() => creditWorkScans.delete(key));
+  }
+  const listener = { isCurrent, progress };
+  scan.listeners.add(listener);
+  try {
+    if (scan.done && isCurrent()) progress(scan);
+    return await scan.promise;
+  } finally { scan.listeners.delete(listener); }
+}
+
+async function scanCreditArchive(slug, key, scan, refresh = false) {
+  const seen = new Set();
+  for (let page = 1; page <= scan.total; page++) {
+    if (![...scan.listeners].some(({ isCurrent }) => isCurrent())) return null;
+    const data = await window.api.browse({ kind: 'cv', tag: slug, page, archiveOnly: true, sourcePages: true, refresh });
+    if (Number.isSafeInteger(data.maxPage)) scan.total = Math.max(scan.total, data.maxPage);
+    for (const card of data.cards) {
+      if (seen.has(card.id)) continue;
+      seen.add(card.id);
+      scan.cards.push(card);
+    }
+    scan.done = page;
+    for (const listener of scan.listeners) {
+      if (listener.isCurrent()) listener.progress(scan);
+    }
+  }
+  creditWorkCache.delete(key);
+  creditWorkCache.set(key, { cards: scan.cards, expires: Date.now() + 5 * 60_000 });
+  if (creditWorkCache.size > 8) creditWorkCache.delete(creditWorkCache.keys().next().value);
+  return scan.cards;
 }
 
 /* ---------------- 搜索 ---------------- */
 
-async function doSearch(q, page = 1) {
+const knownSearchWorks = new Map(), knownSearchActors = new Map();
+function rememberSearchWorks(cards) {
+  for (const { id, title, rj, cvList, cvTags } of cards) {
+    if (!id || !title) continue;
+    knownSearchWorks.delete(id);
+    knownSearchWorks.set(id, { value: title, kind: '作品', aliases: [rj] });
+    for (const actor of cvList || cvTags || []) {
+      const key = actor.slug || actor.jp || actor.en;
+      if (!key) continue;
+      knownSearchActors.delete(key);
+      knownSearchActors.set(key, actor);
+    }
+  }
+  while (knownSearchWorks.size > 160) knownSearchWorks.delete(knownSearchWorks.keys().next().value);
+  while (knownSearchActors.size > 160) knownSearchActors.delete(knownSearchActors.keys().next().value);
+}
+
+function tagSuggestions() {
+  if (state.tagsLoaded) return state.tags.map((entry) => ({ value: entry.label, aliases: [...entry.terms], kind: '标签' }));
+  return tagDirectory.groups.flatMap(([, , items]) =>
+    items.map(([value, ...aliases]) => ({ value, aliases, kind: '标签' })));
+}
+
+function actorSuggestions(actors) {
+  return actors.map(({ jp, en, raw, label, slug }) => ({
+    value: jp || en || label || slug, aliases: [en, jp, raw, label, slug], kind: '声优'
+  }));
+}
+
+function bindSearchBars() {
+  const storage = { getItem: (key) => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) };
+  const attach = (selector, scope, candidates, onSubmit) =>
+    searchAssist.bind($(selector), { storage, scope, candidates, onSubmit });
+  attach('#search', 'global', () => [
+    ...knownSearchWorks.values(), ...actorSuggestions([...state.cvList, ...knownSearchActors.values()]), ...tagSuggestions(),
+    ...state.categories.map(({ label, raw, slug }) => ({ value: tagDirectory.label(raw || label, slug), aliases: [slug, raw, label], kind: '分类' }))
+  ], (q) => { void doSearch(q, 1); });
+  return {
+    tags: attach('#tagFilter', 'tags', tagSuggestions),
+    voice: attach('#cvFilter', 'voice', () => actorSuggestions(voiceDirectoryResults(state.cvAge, ''))),
+    picker: attach('#tagActorSearch', 'voice-picker', () => actorSuggestions(voiceDirectoryResults(state.tagActorAge, '')))
+  };
+}
+
+async function doSearch(q, page = 1, { refresh = false } = {}) {
   state.searchQuery = q;
   setView('search');
   const grid = $('#searchGrid');
@@ -890,7 +1348,7 @@ async function doSearch(q, page = 1) {
   $('#searchSub').textContent = '正在搜索…';
   const isCurrent = startGridRequest(grid, pager, 8);
   try {
-    const data = await window.api.browse({ query: q, page });
+    const data = await window.api.browse({ query: q, page, refresh });
     if (!isCurrent()) return;
     state.pages.search = data.currentPage || page;
     $('#searchSub').textContent = data.cards.length ? `第 ${state.pages.search} 页 · 共 ${data.maxPage} 页` : '没有匹配的作品';
@@ -908,21 +1366,30 @@ async function doSearch(q, page = 1) {
 
 /* ---------------- 详情 ---------------- */
 
-async function openDetail(link) {
+async function openDetail(link, preview = null) {
   const modal = $('#detail');
   const request = Symbol();
   state.detailRequest = request;
   state.detail = null;
   stopPreview();
-  $('#dTitle').removeAttribute('lang');
-  $('#dTitle').textContent = '加载中…';
+  const previewTitle = preview?.title || '';
+  if (previewTitle && containsKana(previewTitle)) $('#dTitle').lang = 'ja';
+  else $('#dTitle').removeAttribute('lang');
+  $('#dTitle').textContent = previewTitle || '加载中…';
   $('#dBadges').innerHTML = '';
-  $('#dMeta').innerHTML = '';
+  $('#dMeta').innerHTML = preview?.rj ? `<span>RJ 号 <b>${esc(preview.rj)}</b></span>` : '';
   $('#dChapters').innerHTML = '';
   $('#dChapCount').textContent = '';
   $('#dTags').innerHTML = '';
   $('#dDesc').textContent = '';
   $('#dCover').innerHTML = '';
+  if (preview?.img) {
+    const previewImg = document.createElement('img');
+    previewImg.alt = '';
+    previewImg.dataset.url = preview.img;
+    $('#dCover').appendChild(previewImg);
+    loadImage(previewImg, preview.img, 'https://japaneseasmr.com/');
+  }
   $('#pStatus').textContent = '正在解析音轨…';
   $('#pTrack').removeAttribute('lang');
   $('#pTrack').textContent = '预览加载中…';
@@ -968,9 +1435,9 @@ async function openDetail(link) {
   $('#dTitle').textContent = title;
   if (containsKana(title)) $('#dTitle').lang = 'ja';
   const badges = [];
-  post.cats.forEach((c) => {
+  new Map((post.cats || []).map((c) => [tagDirectory.label(c), c])).forEach((c, label) => {
     const cls = /^NSFW/i.test(c) ? 'hot' : '';
-    badges.push(`<span class="badge ${cls}">${esc(c)}</span>`);
+    badges.push(`<span class="badge ${cls}">${esc(label)}</span>`);
   });
   if (post.circle) badges.push(`<span class="badge">${esc(post.circle)}</span>`);
   $('#dBadges').innerHTML = badges.join('');
@@ -995,10 +1462,15 @@ async function openDetail(link) {
   }));
 
   if (post.cover) {
-    const coverImg = document.createElement('img');
-    coverImg.alt = '';
-    $('#dCover').appendChild(coverImg);
-    loadImage(coverImg, post.cover, post.url);
+    const existingImg = $('#dCover img');
+    if (!existingImg || existingImg.dataset.url !== post.cover) {
+      $('#dCover').innerHTML = '';
+      const coverImg = document.createElement('img');
+      coverImg.alt = '';
+      coverImg.dataset.url = post.cover;
+      $('#dCover').appendChild(coverImg);
+      loadImage(coverImg, post.cover, post.url);
+    }
   }
 
   $('#dChapCount').textContent = post.chapters.length ? `（${post.chapters.length}）` : '';
@@ -1007,8 +1479,9 @@ async function openDetail(link) {
     : '<li class="chapter-empty">该作品未提供曲目列表</li>';
   $$('#dChapters button[data-seek]').forEach((b) => b.addEventListener('click', () => seekPreview(+b.dataset.seek)));
 
-  $('#dTags').innerHTML = post.tags.length
-    ? post.tags.map((t) => `<button class="chip" lang="ja" data-copy="${esc(t)}" title="点击复制">${esc(t)}</button>`).join('')
+  const detailTags = tagDirectory.chips(post.tags);
+  $('#dTags').innerHTML = detailTags.length
+    ? detailTags.map(({ label, original, untranslated }) => `<button class="chip" data-copy="${esc(label)}" title="${esc((untranslated ? '站点原文：' : '原标签：') + original)}">${esc(label)}${untranslated ? ' <small>原文</small>' : ''}</button>`).join('')
     : '<span class="chapter-empty">无标签</span>';
   $$('#dTags .chip[data-copy]').forEach((el) => el.addEventListener('click', async () => {
     const text = el.dataset.copy;
@@ -1103,7 +1576,7 @@ async function initPreview(post, request) {
 
   if (!post.audioUrl) {
     $('#pTrack').textContent = '试听不可用';
-    $('#pStatus').textContent = '未找到音频源（该作品可能没有试听）';
+    $('#pStatus').textContent = mediaUnavailable(post);
     return;
   }
 
@@ -1131,6 +1604,11 @@ async function initPreview(post, request) {
     audio.onerror = () => status('预览播放失败，但仍可直接下载音频');
   };
   wire();
+  if (post.mediaKind === 'file') {
+    audio.src = url;
+    status(post.mediaSource === 'video' ? '正在加载网页视频的音轨…' : '正在加载预览…');
+    return;
+  }
   if (audio.canPlayType('application/vnd.apple.mpegurl') && !window.Hls) {
     audio.src = url;
     status('正在加载预览…');
@@ -1168,6 +1646,12 @@ function seekPreview(t) {
 
 /* ---------------- 下载弹窗 ---------------- */
 
+function mediaUnavailable(post) {
+  if (post.mediaSource === 'embedded') return '网页有播放器，但未公开可直接读取的媒体源。请用「在浏览器打开」。';
+  if (post.mediaSource === 'protected') return '网页媒体受保护，请在原网页播放。';
+  return '页面未声明可供软件读取的音频或视频源。';
+}
+
 function openDownloadModal(post) {
   const modal = $('#dlModal');
   if (modal.open) return;
@@ -1180,6 +1664,7 @@ function openDownloadModal(post) {
   $$('input[name="dlfmt"]').forEach((r) => { r.checked = r.value === fmt; });
   $('#dlConc').value = state.config.concurrency;
   $('#dlConcOut').textContent = $('#dlConc').value;
+  $('#dlConcRow').hidden = post.mediaKind === 'file';
   modal.showModal();
 }
 
@@ -1188,7 +1673,7 @@ async function quickDownload(link) {
     toast('正在解析', '获取作品音频地址…');
     const post = await window.api.post(link);
     if (!post.audioUrl) {
-      toast('无法下载', '该作品没有可用的音频源', 'err');
+      toast('无法下载', mediaUnavailable(post), 'err');
       return;
     }
     openDownloadModal(post);
@@ -1221,6 +1706,7 @@ async function startDownload() {
       workDate: post.workDate,
       date: post.date,
       audioUrl: post.audioUrl,
+      mediaKind: post.mediaKind,
       cats: post.cats,
       chapters: post.chapters
     }, { dir, format, concurrency });
@@ -1699,26 +2185,164 @@ async function boot() {
     setView(btn.dataset.view);
   });
 
-  $('#search').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-      e.preventDefault();
-      const q = $('#search').value.trim();
-      if (q) doSearch(q, 1);
-    }
-  });
+  const searchUi = bindSearchBars();
 
   // 声优筛选 + 排序切换
-  $('#cvFilter').addEventListener('input', () => renderCvList());
+  $('#cvFilter').addEventListener('input', () => {
+    state.cvLimit = CV_PER_PAGE;
+    renderCvList();
+  });
+  const closeCvWorks = () => {
+    gridRequests.delete($('#cvPostGrid'));
+    $('#cvPostGrid').removeAttribute('aria-busy');
+    $('#cvPostGrid').replaceChildren();
+    $('#cvPager').replaceChildren();
+    $('#cvSubHead').hidden = true;
+    state.current.cvSlug = '';
+    state.cvWorkAge = '';
+  };
+  $('#cvAgeTabs').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-age]');
+    if (!button || button.dataset.age === state.cvAge) return;
+    state.cvAge = button.dataset.age;
+    state.cvLimit = CV_PER_PAGE;
+    closeCvWorks();
+    renderCvList();
+    startCvRatingScan();
+  });
+  $('#btnCvIndex').onclick = (event) => toggleVoiceIndex(state.cvAge, event.currentTarget);
+  $('#btnMoreCv').onclick = () => {
+    const index = state.cvLimit;
+    state.cvLimit += CV_PER_PAGE;
+    renderCvList();
+    $('#cvGrid').children[index]?.focus();
+  };
   $('#cvGrid').addEventListener('click', (event) => {
     const card = event.target.closest('.cv-card');
-    if (card) void openCv(card.dataset.cv);
+    if (card) {
+      searchUi.voice.record($('#cvFilter').value);
+      void openCv(card.dataset.cv, 1, '', state.cvAge === 'all' ? '' : state.cvAge);
+    }
   });
-  $('#btnBackCv').onclick = () => $('#content').scrollTo({ top: 0 });
-  $('#btnBackTags').onclick = () => $('#content').scrollTo({ top: 0 });
+  $('#tagFilter').addEventListener('input', () => {
+    state.tagLimit = TAGS_PER_PAGE;
+    renderTags();
+  });
+  $('#tagGroups').addEventListener('click', (event) => {
+    const group = event.target.closest('[data-group]');
+    if (!group) return;
+    state.tagGroup = group.dataset.group;
+    state.tagLimit = TAGS_PER_PAGE;
+    $('#tagFilter').value = '';
+    searchUi.tags.close();
+    renderTags();
+  });
+  $('#tagCloud').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-tag]');
+    if (!button) return;
+    const entry = state.tags.find((tag) => tag.key === button.dataset.tag);
+    if (entry) {
+      if ($('#tagFilter').value.trim()) searchUi.tags.record(entry.label);
+      changeTagSelection(`tag:${entry.key}`, entry);
+    }
+  });
+  $('#btnMoreTags').onclick = () => {
+    state.tagLimit += TAGS_PER_PAGE;
+    renderTags({ append: true });
+  };
+  $('#tagSelection').addEventListener('click', (event) => {
+    const chip = event.target.closest('[data-remove-filter]');
+    if (chip) {
+      changeTagSelection(chip.dataset.removeFilter);
+      ($('#tagSelection button') || $('#tagFilter')).focus();
+    }
+  });
+  $('#btnClearTags').onclick = () => {
+    state.tagSelection.clear();
+    changeTagSelection('');
+    $('#tagFilter').focus();
+  };
+  $('#btnApplyTags').onclick = () => { void openTagFilters(); };
+  async function loadTagActors() {
+    if (state.cvLoaded && cvRatings) {
+      renderTagActors();
+      startCvRatingScan();
+      return;
+    }
+    $('#tagActorList').textContent = '加载声优目录…';
+    try {
+      await Promise.all([getCvList(), getCvRatings()]);
+      renderTagActors();
+      searchUi.picker.update();
+      startCvRatingScan();
+    }
+    catch (error) {
+      renderLoadError($('#tagActorList'), '声优目录加载失败', error, loadTagActors);
+    }
+  }
+  $('#btnTagActors').onclick = (event) => {
+    const picker = $('#tagActorPicker');
+    picker.hidden = !picker.hidden;
+    event.currentTarget.setAttribute('aria-expanded', String(!picker.hidden));
+    if (picker.hidden) searchUi.picker.close();
+    else {
+      void loadTagActors();
+      $('#tagActorSearch').focus();
+    }
+  };
+  $('#tagActorSearch').oninput = () => {
+    state.tagActorLimit = CV_PER_PAGE;
+    $('#tagActorList').scrollTop = 0;
+    renderTagActors();
+  };
+  $('#tagActorAgeTabs').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-age]');
+    if (!button || button.dataset.age === state.tagActorAge) return;
+    state.tagActorAge = button.dataset.age;
+    state.tagActorLimit = CV_PER_PAGE;
+    $('#tagActorList').scrollTop = 0;
+    renderTagActors();
+    startCvRatingScan();
+  });
+  $('#btnTagActorIndex').onclick = (event) => toggleVoiceIndex(state.tagActorAge, event.currentTarget);
+  $('#btnMoreTagActors').onclick = () => {
+    const index = state.tagActorLimit;
+    state.tagActorLimit += CV_PER_PAGE;
+    renderTagActors();
+    $('#tagActorList').children[index]?.focus();
+  };
+  $('#tagActorList').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-actor-key]');
+    const actor = button && state.cvList.find((entry) => entry.slug === button.dataset.slug);
+    if (actor) {
+      searchUi.picker.record($('#tagActorSearch').value);
+      changeTagSelection(button.dataset.actorKey, creditFilter(actor, state.tagActorAge));
+    }
+  });
+  $('#btnCvToTags').onclick = () => {
+    const slug = state.current.cvSlug;
+    if (!slug) return;
+    const actor = state.cvList.find((entry) => entry.slug === slug) || { slug, label: slug };
+    const age = state.cvWorkAge;
+    const key = creditFilterKey(slug, age);
+    if (!state.tagSelection.has(key)) changeTagSelection(key, creditFilter(actor, age));
+    setView('tags');
+    $('#tagFilter').focus();
+  };
+  $('#btnBackCv').onclick = () => {
+    closeCvWorks();
+    renderCvList();
+    startCvRatingScan();
+    $('#content').scrollTo({ top: 0 });
+  };
+  $('#btnBackTags').onclick = () => {
+    $('#content').scrollTo({ top: 0 });
+    $('#tagFilter').focus({ preventScroll: true });
+  };
   $('#btnCvOrder').onclick = () => {
     if (!state.current.cvSlug) return;
     const next = state.current.cvOrder === 'oldest' ? '' : 'oldest';
-    openCv(state.current.cvSlug, 1, next);
+    openCv(state.current.cvSlug, 1, next, state.cvWorkAge);
   };
 
   $('#btnRefresh').onclick = async (e) => {
@@ -1726,19 +2350,23 @@ async function boot() {
     btn.disabled = true;
     btn.classList.add('spin');
     try {
-      if (state.view === 'home') await loadHome(state.pages.home);
+      if (state.view === 'home') await loadHome(state.pages.home, { refresh: true });
       else if (state.view === 'categories') {
-        if (state.current.catSlug) await openCategory(state.current.catSlug, state.pages.cat);
+        if (state.current.catSlug) await openCategory(state.current.catSlug, state.pages.cat, { refresh: true });
         else await loadCategories();
       } else if (state.view === 'tags') {
-        if (state.current.tagSlug) await openTag(state.current.tagSlug, state.pages.tag);
-        else await loadTags();
+        if (!$('#tagSubHead').hidden) {
+          await openTagFilters(1, true);
+        }
+        else await loadTags({ refresh: true });
       }
       else if (state.view === 'cv') {
-        if (state.current.cvSlug) await openCv(state.current.cvSlug, state.pages.cv, state.current.cvOrder);
+        if (state.current.cvSlug) {
+          await openCv(state.current.cvSlug, state.pages.cv, state.current.cvOrder, state.cvWorkAge, true);
+        }
         else await loadCvList(true);
       }
-      else if (state.view === 'search' && state.searchQuery) await doSearch(state.searchQuery, state.pages.search);
+      else if (state.view === 'search' && state.searchQuery) await doSearch(state.searchQuery, state.pages.search, { refresh: true });
       else if (state.view === 'library') await loadLibrary();
       else if (state.view === 'downloads') {
         if (downloadTab === 'history') await loadDownloadHistory();

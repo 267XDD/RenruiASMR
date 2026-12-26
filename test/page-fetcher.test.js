@@ -119,12 +119,47 @@ app.on('window-all-closed', () => { /* 测试里保持进程存活 */ });
     pf.close();
   }
 
-  // 7. 串行队列：并发 5 个请求不会互相踩
+  // 7. 并发与优先级队列：并发 5 个请求不会互相踩，且高优先级插队到低优先级之前
   {
     const pf = make();
     const htmls = await Promise.all(Array.from({ length: 5 }, () => pf.fetchHtml(mock.url + '/pass', { retries: 0 })));
     check('并发请求全部成功', htmls.every((h) => h.includes('Japanese ASMR')));
     check('统计计数正确', pf.stats.pages === 5, `pages=${pf.stats.pages}`);
+
+    // 用 maxConcurrency=1 确定性验证 high 优先级插队到排队的 low 之前
+    const pfPrio = new PageFetcher({
+      getSession: async () => ses,
+      siteUrl: mock.url,
+      onState: () => {},
+      maxConcurrency: 1
+    });
+    await pfPrio.fetchHtml(mock.url + '/pass', { retries: 0 });
+    const order = [];
+    const origFetch = pfPrio._pageFetch.bind(pfPrio);
+    pfPrio._pageFetch = async (url, timeout) => {
+      const tag = new URL(url).searchParams.get('tag');
+      if (tag) order.push(tag);
+      await new Promise((r) => setTimeout(r, 30));
+      return origFetch(url, timeout);
+    };
+    const p1 = pfPrio.fetchHtml(mock.url + '/pass?tag=first', { retries: 0, priority: 'low' });
+    const p2 = pfPrio.fetchHtml(mock.url + '/pass?tag=low-queued', { retries: 0, priority: 'low' });
+    const p3 = pfPrio.fetchHtml(mock.url + '/pass?tag=high-urgent', { retries: 0, priority: 'high' });
+    await Promise.all([p1, p2, p3]);
+    check('高优先级请求排在低优先级之前', order.join(',') === 'first,high-urgent,low-queued', order.join(','));
+    pfPrio.close();
+    pf.close();
+  }
+
+  // 响应头已到，但正文无限停滞时，后续请求也应能继续。
+  {
+    const pf = make();
+    await pf.fetchHtml(mock.url + '/pass', { retries: 0 });
+    const slow = pf.fetchHtml(mock.url + '/slow-body', { timeout: 500 }).catch((e) => e);
+    const next = pf.fetchHtml(mock.url + '/pass', { retries: 0 });
+    const err = await slow;
+    check('响应正文停滞时报超时', err.timedOut === true && /读取网页超时/.test(err.message), err.message);
+    check('超时后下一次网页请求能够完成', (await next).includes('Japanese ASMR'));
     pf.close();
   }
 

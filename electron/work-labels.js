@@ -23,10 +23,33 @@ function parseCvLabel(raw) {
   return { en, jp, label: jp || en, raw: text };
 }
 
+const closing = new Map([['【', '】'], ['[', ']'], ['［', '］'], ['（', '）'], ['(', ')'], ['「', '」'], ['『', '』']]);
+const closingChars = new Set(closing.values());
+const bracketForm = (c) => c === '）' ? ')' : c === '］' ? ']' : c;
+
+// Pair brackets inside bilingual credits/aliases; only an outer closer ends the field.
+function creditEnd(text, start = 0, outer = '') {
+  const pending = outer ? [outer] : [];
+  for (let n = start; n < text.length; n++) {
+    const c = text[n];
+    if (closing.has(c)) pending.push(closing.get(c));
+    else if (closingChars.has(c)) {
+      if (!pending.length) return n;
+      if (bracketForm(c) === bracketForm(pending.at(-1))) {
+        pending.pop();
+        if (outer && !pending.length) return n;
+      }
+    }
+  }
+  return -1;
+}
+
 function titleCredits(title) {
   const names = [];
-  for (const m of title.matchAll(/[【\[（(「]\s*(?:CV|ＣＶ|声優)\s*[:：]\s*([^】\]）)」]+)[】\]）)」]/gi)) {
-    names.push(m[1].trim());
+  for (const m of title.matchAll(/([【\[［（(「『])\s*(?:CV|ＣＶ|声[優优])\s*[:：]\s*/gi)) {
+    const start = m.index + m[0].length;
+    const end = creditEnd(title, start, closing.get(m[1]));
+    if (end > start) names.push(title.slice(start, end).trim());
   }
   return names.filter(Boolean).join('、');
 }
@@ -35,11 +58,22 @@ function titleCredits(title) {
 // Stop before splitting names: punctuation later in the title is not a CV separator.
 function creditText(value) {
   const text = value.trim();
-  const explicit = titleCredits(text);
-  if (explicit) return explicit;
-  const body = text.replace(/^(?:CV|ＣＶ|声優)\s*[:：]\s*/i, '');
-  const prefix = /^([^【\[［「『】\]］」』]+)[】\]］」』]/.exec(body);
-  return (prefix ? prefix[1] : body).trim();
+  if (/^[【\[［（(「『]\s*(?:CV|ＣＶ|声[優优])\s*[:：]/i.test(text)) {
+    const explicit = titleCredits(text);
+    if (explicit) return explicit;
+  }
+  const body = text.replace(/^(?:CV|ＣＶ|声[優优])\s*[:：]\s*/i, '');
+  const end = creditEnd(body);
+  return (end < 0 ? body : body.slice(0, end)).trim();
+}
+
+function displayActorName(value) {
+  let text = creditText(value || '');
+  if (/^[【\[［「『]/.test(text)) {
+    const end = creditEnd(text, 1, closing.get(text[0]));
+    if (end > 0) text = text.slice(1, end);
+  }
+  return text.replace(/^[【\[［「『]+\s*/, '').replace(/[】\]］」』\s]+$/, '').trim();
 }
 
 function readCredits(scope, title = '') {
@@ -56,7 +90,7 @@ function readCredits(scope, title = '') {
   });
   if (field.length) return creditText(copy.text().replace(/、+/g, '、').replace(/^\s*CV\s+/i, '')) || fallback;
   copy.find('div,p,li,h2,time').after('\n');
-  const line = copy.text().match(/(?:^|[\s【\[（(])(?:CV|ＣＶ|声優)\s*[:：][ \t]*([^\r\n]+)/i);
+  const line = copy.text().match(/(?:^|[\s【\[［（(「『])(?:CV|ＣＶ|声[優优])\s*[:：][ \t]*([^\r\n]+)/i);
   const credit = line?.[1].trim() || '';
   return creditText(credit) || fallback;
 }
@@ -82,8 +116,7 @@ function resolveActors(cv, candidates = [], index = {}) {
     const tag = keys.map(k => local.get(k)).find(Boolean);
     const slug = keys.map(k => index.byName?.get(k)).find(Boolean);
     const hit = (tag?.slug && index.map?.get(tag.slug)) || index.map?.get(slug);
-    const jp = creditText(tag?.jp || hit?.jp || parsed.jp || (japanese.test(raw) ? raw : ''))
-      .trim().replace(/^[【\[「『［]+\s*/, '').replace(/[】\]」』］\s]+$/, '');
+    const jp = displayActorName(tag?.jp || hit?.jp || parsed.jp || (japanese.test(raw) ? raw : ''));
     const actor = { ...parsed, ...(tag || hit), slug: tag?.slug || slug || '', jp, label: jp || raw };
     const key = nameKey(actor.label);
     if (!result.has(key) || !result.get(key).slug) result.set(key, actor);
@@ -91,23 +124,4 @@ function resolveActors(cv, candidates = [], index = {}) {
   return [...result.values()];
 }
 
-const translations = new Map([
-  ['affair', '浮気'], ['cheating/adultery', '浮気'], ['cuckoldry (netorase)', '寝取らせ'],
-  ['femdom', '女性優位'], ['oho voice', 'オホ声'], ['vulgar moans', '下品な喘ぎ声'],
-  ['binaural', 'バイノーラル'], ['ear cleaning', '耳かき'], ['whispering', 'ささやき'],
-  ['ear licking', '耳舐め'], ['healing', '癒し']
-]);
-
-function japaneseTags(tags, actors) {
-  const names = new Map(actors.filter(a => a.jp && a.en).map(a => [nameKey(a.en), a.jp]));
-  const labels = new Set();
-  for (const raw of tags) {
-    const { jp } = parseCvLabel(raw);
-    const label = jp || names.get(nameKey(raw)) || translations.get(raw.toLowerCase()) ||
-      (japanese.test(raw) ? raw : /^\d{4}$/.test(raw) ? `${raw}年` : '');
-    if (label) labels.add(label);
-  }
-  return [...labels];
-}
-
-module.exports = { nameKey, parseCvLabel, readCredits, resolveActors, japaneseTags, titleCredits };
+if (typeof module === 'object') module.exports = { nameKey, parseCvLabel, readCredits, resolveActors, titleCredits, displayActorName };

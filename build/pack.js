@@ -61,6 +61,7 @@ const IGNORE = [
     appVersion: require(path.join(ROOT, 'package.json')).version,
     platform: 'win32',
     arch: 'x64',
+    ...(process.env.ELECTRON_ZIP_DIR ? { electronZipDir: process.env.ELECTRON_ZIP_DIR } : {}),
     icon: path.join(ROOT, 'assets', 'icon.ico'),
     overwrite: true,
     asar: true,

@@ -55,6 +55,11 @@ function createMock({ port = 0 } = {}) {
     }
     if (url === '/404') return send(404, '<html><head><title>Not Found</title></head><body>' + 'x'.repeat(3000) + '</body></html>');
     if (url === '/slow') { setTimeout(() => send(200, REAL_HTML), 3000); return; }
+    if (url === '/slow-body') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.write('<html><body>'); // Never finishes; the client must release the browse queue.
+      return;
+    }
     return send(404, 'nope');
   });
 

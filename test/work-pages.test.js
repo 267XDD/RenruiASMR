@@ -15,3 +15,20 @@ test('16-card pages preserve all records including partial final pages', async (
     }
   }
 });
+
+test('workPage fetches next and tail pages concurrently when both are needed', async () => {
+  const records = Array.from({ length: 140 }, (_, i) => i); // 10 source pages, 9 display pages
+  let inFlight = 0;
+  let peak = 0;
+  const read = async (p) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 15));
+    inFlight--;
+    return { cards: records.slice((p - 1) * 14, p * 14), maxPage: 10 };
+  };
+  const result = await workPage(1, read);
+  assert.equal(result.cards.length, 16);
+  assert.equal(result.maxPage, 9);
+  assert.equal(peak, 2);
+});

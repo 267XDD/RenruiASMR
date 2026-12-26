@@ -1,7 +1,7 @@
-﻿{
+{
   "name": "renrui-asmr",
   "productName": "RenruiASMR",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "description": "人瑞ASMR — japaneseasmr.com 桌面音频下载器",
   "main": "electron/main.js",
@@ -16,7 +16,7 @@
     "start": "electron .",
     "pack": "node build/pack.js",
     "test": "npm run test:works && electron test/page-fetcher.test.js",
-    "test:works": "node --test test/work-labels.test.js test/work-pages.test.js test/cv-refresh.test.js test/sfw-credits.test.js test/library-credits.test.js"
+    "test:works": "node --test test/work-labels.test.js test/work-pages.test.js test/cv-refresh.test.js test/sfw-credits.test.js test/library-credits.test.js test/tag-directory.test.js test/browse-filters.test.js test/cv-rating-index.test.js test/search-assist.test.js test/media-source.test.js test/direct-media.test.js test/segment-pool.test.js"
   },
   "devDependencies": {
     "@electron/packager": "^18.3.6",

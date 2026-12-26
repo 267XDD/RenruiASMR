@@ -57,17 +57,20 @@ class PageFetcher {
    * @param {(state: object) => void} [opts.onState]
    * @param {number} [opts.verifyTimeout] 单轮验证最长等待（毫秒）
    */
-  constructor({ getSession, siteUrl, onState, verifyTimeout = 120000 }) {
+  constructor({ getSession, siteUrl, onState, verifyTimeout = 120000, maxConcurrency = 2 }) {
     this.getSession = getSession;
     this.siteUrl = siteUrl;
     this.onState = onState || (() => {});
     this.verifyTimeout = verifyTimeout;
+    this.maxConcurrency = Math.max(1, maxConcurrency);
 
     this.win = null;
     this.ses = null;
     this.ready = false;
     this.starting = null;
-    this.queue = Promise.resolve();
+    this._pendingHigh = [];
+    this._pendingLow = [];
+    this._inFlight = 0;
     this.lastUsed = 0;
     this.idleTimer = null;
     this.refreshTimer = null;
@@ -407,13 +410,15 @@ class PageFetcher {
   /* ------------------------------------------------------------------ */
 
   /** 在页面里用页面自身的 fetch 取 HTML（返回结构化结果，不抛异常） */
-  async _pageFetch(url) {
+  async _pageFetch(url, timeout = 45_000) {
     const win = this.win;
     if (!win || win.isDestroyed()) throw new Error('验证窗口已关闭');
     return win.webContents.executeJavaScript(`
       (async () => {
+        const signal = AbortSignal.timeout(${JSON.stringify(timeout)});
         try {
           const res = await fetch(${JSON.stringify(url)}, {
+            signal,
             credentials: 'include',
             cache: 'no-store',
             redirect: 'follow',
@@ -428,7 +433,7 @@ class PageFetcher {
             text
           };
         } catch (e) {
-          return { ok: false, status: 0, mitigated: '', text: '', error: String((e && e.message) || e) };
+          return { ok: false, status: 0, mitigated: '', text: '', timedOut: signal.aborted, error: String((e && e.message) || e) };
         }
       })()
     `);
@@ -444,6 +449,32 @@ class PageFetcher {
     return LEGAL_BLOCK_RE.test(text.slice(0, 6000));
   }
 
+  _enqueue(run, priority = 'high') {
+    return new Promise((resolve, reject) => {
+      const bucket = priority === 'low' ? this._pendingLow : this._pendingHigh;
+      bucket.push({ run, resolve, reject });
+      this._pumpQueue();
+    });
+  }
+
+  _pumpQueue() {
+    // 尚未通过验证时只放 1 路进场做单飞验证；验证就绪后允许温和并发（默认 2 路），
+    // 利用渲染进程 HTTP/2 多路复用加速跨页/详情抓取，同时保持前台高优先级插队。
+    const limit = this.ready ? this.maxConcurrency : 1;
+    while (this._inFlight < limit) {
+      const next = this._pendingHigh.shift() || this._pendingLow.shift();
+      if (!next) break;
+      this._inFlight++;
+      Promise.resolve()
+        .then(() => next.run())
+        .then(next.resolve, next.reject)
+        .finally(() => {
+          this._inFlight--;
+          this._pumpQueue();
+        });
+    }
+  }
+
   /**
    * 取一个站点页面的 HTML。
    * 失败分类：
@@ -451,7 +482,7 @@ class PageFetcher {
    *   · 451 地区封锁 → 立即失败（换节点才有用，重试无意义）
    *   · 404 / 410  → 立即失败，带 notFound 标记（业务层正常处理）
    */
-  async fetchHtml(url, { retries = 2 } = {}) {
+  async fetchHtml(url, { retries = 2, timeout = 45_000, priority = 'high' } = {}) {
     const run = async () => {
       let lastErr;
       for (let attempt = 0; attempt <= retries; attempt++) {
@@ -463,9 +494,13 @@ class PageFetcher {
             throw Object.assign(new Error('站点验证已取消，请重试'), { cancelled: true });
           }
 
-          const result = await this._pageFetch(url);
+          // 验证刚通过时立刻唤醒队列中的下一路并行请求
+          if (this.ready && this._inFlight < this.maxConcurrency) this._pumpQueue();
+
+          const result = await this._pageFetch(url, timeout);
           const body = result.text || '';
 
+          if (result.timedOut) throw Object.assign(new Error('读取网页超时，请重试'), { timedOut: true });
           if (result.error) throw new Error(`请求失败：${result.error}`);
 
           if (result.status === 451 || PageFetcher.isLegalBlockText(body)) {
@@ -511,6 +546,7 @@ class PageFetcher {
 
           this.stats.errors++;
           this.stats.lastError = e.message;
+          if (e.timedOut) throw e;           // Release the queue instead of revalidating a slow response.
 
           if (attempt < retries) {
             await sleep(800 * (attempt + 1) + Math.random() * 400);
@@ -520,9 +556,7 @@ class PageFetcher {
       throw lastErr;
     };
 
-    const task = this.queue.then(run, run);
-    this.queue = task.catch(() => {});
-    return task;
+    return this._enqueue(run, priority);
   }
 
   /* ------------------------------------------------------------------ */

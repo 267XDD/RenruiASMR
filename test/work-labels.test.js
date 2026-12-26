@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const { load } = require('cheerio');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const { nameKey, parseCvLabel, readCredits, resolveActors, japaneseTags } = require('../electron/work-labels');
+const { nameKey, parseCvLabel, readCredits, resolveActors, displayActorName } = require('../electron/work-labels');
+const tagDirectory = require('../renderer/tag-directory');
 
 const map = new Map([
   ['kanou', parseCvLabel('Kanou Ichika 【叶一華】')],
@@ -57,15 +58,10 @@ test('detail links and line breaks stay separate without the CV index', () => {
   assert.deepEqual(resolveActors(readCredits($.root()), tags).map(a => a.jp), ['叶一華', '柚木つばめ', '一ノ瀬こまち']);
 });
 
-test('work tags are Japanese, unique and ready to copy', () => {
-  const tags = ['Sisters 【姉妹】', '姉妹', 'femdom', '女性優位', 'Tsubame Yuzuki', 'Healing [癒し]', 'Unknown'];
-  assert.deepEqual(japaneseTags(tags, [...map.values()]), ['姉妹', '女性優位', '柚木つばめ', '癒し']);
-});
-
 test('card markup keeps RJ and one link per resolved actor, with no romanization', () => {
   const source = fs.readFileSync(require.resolve('../renderer/app.js'), 'utf8');
   const render = vm.runInNewContext(source.slice(source.indexOf('function actorLinks('), source.indexOf('function renderCards(')) + '\ncardHtml', {
-    esc: String, containsKana: () => false
+    esc: String, containsKana: () => false, displayActorName, tagDirectory
   });
   const cvList = resolveActors('Kanou Ichika, Tsubame Yuzuki', [], index);
   const $ = load(render({ rj: 'RJ01778829', cvList, cats: [], title: 'test' }, ''));

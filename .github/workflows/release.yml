@@ -2,16 +2,19 @@ name: Windows portable release
 on:
   push:
     tags: ['v*.*.*']
-    branches: [main]
-    paths: ['.github/releases/v1.2.0.md']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (e.g. v1.3.0)'
+        required: true
+        type: string
 permissions:
   contents: write
 jobs:
   portable:
-    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     env:
-      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.0' }}
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6

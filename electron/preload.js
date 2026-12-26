@@ -15,8 +15,9 @@ contextBridge.exposeInMainWorld('api', {
 
   // 站点
   categories: () => invoke('site:categories'),
-  tags: () => invoke('site:tags'),
+  tags: (opts) => invoke('site:tags', opts),
   cvList: () => invoke('site:cvList'),
+  cvRatings: (action, age) => invoke('site:cvRatings', action, age),
   cvInfo: (slug) => invoke('site:cvInfo', slug),
   browse: (params) => invoke('site:browse', params),
   verifySite: (url) => invoke('site:verify', url),
@@ -29,7 +30,7 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('site:state', h);
   },
   enrichCardActors: (cards) => invoke('site:enrichCardActors', cards),
-  post: (url) => invoke('site:post', url),
+  post: (url, opts) => invoke('site:post', url, opts),
   image: (url, referer) => invoke('net:image', url, referer),
 
   // 任务

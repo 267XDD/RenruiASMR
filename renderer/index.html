@@ -103,23 +103,29 @@
       <div class="view" id="view-cv" hidden>
         <div class="view-head">
           <h1>声优</h1>
-          <div class="view-sub">共 <span id="cvCount">0</span> 位声优，点击查看该声优的全部作品（默认按发售时间倒序）</div>
+          <div class="view-sub">按作品年龄分级浏览。不同署名独立，同一署名可出现在多个分级。</div>
         </div>
+        <div class="cv-age-tabs" id="cvAgeTabs" role="group" aria-label="声优分级"></div>
         <div class="cv-toolbar">
           <div class="search-wrap cv-filter">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input id="cvFilter" type="search" aria-label="按日文名或罗马音筛选声优" placeholder="筛选声优（日文名 / 罗马音）" autocomplete="off" spellcheck="false">
           </div>
-          <div class="cv-hint" id="cvHint" role="status"></div>
+          <div class="cv-index-status">
+            <div class="cv-hint" id="cvHint" role="status"></div>
+            <button class="btn ghost small" id="btnCvIndex" type="button" hidden>暂停索引</button>
+          </div>
         </div>
         <div class="cv-grid" id="cvGrid"></div>
+        <button class="btn ghost small" id="btnMoreCv" type="button" hidden>显示更多声优</button>
 
         <div class="view-head sub-head" id="cvSubHead" hidden>
           <h2 id="cvSubTitle"></h2>
-          <div class="view-sub" id="cvSubDesc"></div>
+          <div class="view-sub" id="cvSubDesc" role="status"></div>
           <div class="head-actions">
             <button class="btn ghost small" id="btnBackCv" type="button">返回声优列表</button>
             <button class="btn ghost small" id="btnCvOrder">切换为最早发布</button>
+            <button class="btn ghost small" id="btnCvToTags" type="button">搭配标签筛选</button>
           </div>
         </div>
         <div class="grid" id="cvPostGrid"></div>
@@ -129,12 +135,52 @@
       <div class="view" id="view-tags" hidden>
         <div class="view-head">
           <h1>标签</h1>
-          <div class="view-sub">共 <span id="tagCount">0</span> 个标签，点击浏览</div>
         </div>
-        <div class="tag-cloud" id="tagCloud"></div>
+        <div class="tag-browser">
+          <div class="tag-toolbar">
+            <div class="tag-search-field">
+              <input id="tagFilter" type="search" placeholder="搜索标签（中文 / 日文 / 英文）" aria-label="搜索标签" autocomplete="off" spellcheck="false">
+            </div>
+            <button class="btn ghost small" type="button" id="btnTagActors" aria-expanded="false" aria-controls="tagActorPicker">添加声优</button>
+          </div>
+          <div class="tag-actor-picker" id="tagActorPicker" hidden>
+            <div class="cv-age-tabs" id="tagActorAgeTabs" role="group" aria-label="声优分级"></div>
+            <div class="cv-toolbar">
+              <div class="search-wrap cv-filter">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input id="tagActorSearch" type="search" placeholder="筛选声优（日文名 / 罗马音）" aria-label="筛选声优" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="cv-index-status">
+                <div class="cv-hint" id="tagActorHint" role="status"></div>
+                <button class="btn ghost small" id="btnTagActorIndex" type="button" hidden>暂停索引</button>
+              </div>
+            </div>
+            <div id="tagActorList" class="cv-grid"></div>
+            <button class="btn ghost small" id="btnMoreTagActors" type="button" hidden>显示更多声优</button>
+          </div>
+          <div class="tag-groups" id="tagGroups" role="group" aria-label="标签分组"></div>
+          <div class="tag-browser-head" id="tagBrowserHead" hidden>
+            <h2 id="tagGroupTitle"></h2>
+            <span id="tagCount" class="view-sub" role="status"></span>
+          </div>
+          <div id="tagCatalogHint" class="tag-catalog-hint" role="status" hidden></div>
+          <div class="tag-cloud" id="tagCloud"></div>
+          <button class="btn ghost small" id="btnMoreTags" type="button" hidden>显示更多</button>
+          <div class="filter-selection" aria-label="已选筛选条件">
+            <div class="filter-selection-text"><strong id="tagSelectionCount">还未选择条件</strong><span>结果须同时满足所有已选条件</span></div>
+            <div class="filter-chips" id="tagSelection"></div>
+            <div class="filter-actions">
+              <button class="btn ghost small" id="btnClearTags" type="button" disabled>清空</button>
+              <button class="btn small" id="btnApplyTags" type="button" disabled>查看作品</button>
+            </div>
+          </div>
+        </div>
         <div class="view-head sub-head" id="tagSubHead" hidden>
           <h2 id="tagSubTitle"></h2>
-          <div class="head-actions"><button class="btn ghost small" id="btnBackTags" type="button">返回标签</button></div>
+          <div class="view-sub" id="tagResultStatus" role="status"></div>
+          <div class="head-actions">
+            <button class="btn ghost small" id="btnBackTags" type="button">返回标签</button>
+          </div>
         </div>
         <div class="grid" id="tagGrid"></div>
         <div class="pager" id="tagPager"></div>
@@ -371,7 +417,7 @@
         <label class="radio"><input type="radio" name="dlfmt" value="mp3"><span>MP3</span></label>
       </div>
     </div>
-    <div class="form-row">
+    <div class="form-row" id="dlConcRow">
       <label for="dlConc">并发</label>
       <div class="range-row">
         <input type="range" id="dlConc" min="1" max="16" step="1">
@@ -386,6 +432,11 @@
 </dialog>
 
 <div class="toasts" id="toasts"></div>
+<script src="../electron/work-labels.js"></script>
+<script src="dlsite-genres.js"></script>
+<script src="tag-directory.js"></script>
+<script src="browse-filters.js"></script>
+<script src="search-assist.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

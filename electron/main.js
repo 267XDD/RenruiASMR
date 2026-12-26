@@ -2,8 +2,7 @@
 
 /**
  * 人瑞ASMR —— 主进程
- * 只下载音频：站点把音轨封装在 HLS (.m3u8) 里，这里顺序下载 TS 分片，
- * 再用 ffmpeg 无损封装成 M4A（或转成 MP3），不落地任何视频文件。
+ * 只保存音频：处理公开 HLS 或页面直接声明的媒体文件，用 FFmpeg 输出 M4A/MP3。
  */
 
 const { app, BrowserWindow, ipcMain, dialog, shell, session, Menu } = require('electron');
@@ -12,10 +11,16 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
-const { pathToFileURL } = require('node:url');
+const { pathToFileURL, fileURLToPath } = require('node:url');
 const { PageFetcher } = require('./page-fetcher');
 const identity = require('./browser-identity');
-const { nameKey, parseCvLabel, readCredits, resolveActors, japaneseTags } = require('./work-labels');
+const { nameKey, parseCvLabel, readCredits, resolveActors } = require('./work-labels');
+const { readCvDirectory, readWorkTags, tagSource, decodeTagSlug } = require('./cv-directory');
+const { workRating } = require('../renderer/browse-filters');
+const { archives: cvRatingArchives, archiveMaxPage, createRatingIndex } = require('./cv-rating-index');
+const { classify, extractMedia, mediaUrl, protectedPlaylist } = require('./media-source');
+const { saveMediaResponse, directInput, audioMapping } = require('./direct-media');
+const { runSegmentPool } = require('./segment-pool');
 
 const APP_NAME = '人瑞ASMR';        // 界面显示名（窗口标题、关于页）
 // 注意：app.setName() 绝对不能传中文！
@@ -28,8 +33,16 @@ const APP_NAME = '人瑞ASMR';        // 界面显示名（窗口标题、关于
 //    真正的解法是升级内核（Electron 33 → 45），详见 browser-identity.js。
 const APP_ID = 'RenruiASMR';
 const SITE = 'https://japaneseasmr.com';
-const MAIN_PAGE = path.join(__dirname, '..', 'renderer', 'index.html');
-const MAIN_PAGE_URL = pathToFileURL(MAIN_PAGE).href;
+const MAIN_PAGE = path.resolve(__dirname, '..', 'renderer', 'index.html');
+const MAIN_PAGE_KEY = process.platform === 'win32' ? MAIN_PAGE.toLowerCase() : MAIN_PAGE;
+
+function isMainPageUrl(url) {
+  if (typeof url !== 'string' || !url.startsWith('file:')) return false;
+  try {
+    const resolved = path.resolve(fileURLToPath(url));
+    return (process.platform === 'win32' ? resolved.toLowerCase() : resolved) === MAIN_PAGE_KEY;
+  } catch { return false; }
+}
 // 统一浏览器身份。版本号从 Electron 内核推导，升级 Electron 后自动跟随。
 const UA = identity.USER_AGENT;
 
@@ -173,6 +186,10 @@ async function getDispatcher() {
   const mode = config.proxy;
   const request = (async () => {
     const proxyUrl = await resolveProxyUrl(mode);
+    // 代理地址未变化时继续复用现有连接池，避免每分钟丢弃 keep-alive 连接重新 TLS 握手
+    if (cachedProxy.agent && cachedProxy.url === proxyUrl) {
+      return { at: Date.now(), agent: cachedProxy.agent, url: proxyUrl };
+    }
 
     const { ProxyAgent, Agent } = require('undici');
     const agent = proxyUrl
@@ -194,18 +211,91 @@ function resetDispatcher() {
   cachedProxy = { at: 0, agent: null, url: null };
   dispatcherRequest = null;
   homeDocumentRequest = null;
+  browsePageCache.clear();
+  postCache.clear();
+  tagsCache.clear();
 }
+
+function createTimedCache(maxEntries, ttlMs) {
+  const store = new Map();
+  const pending = new Map();
+  return {
+    get(key) {
+      const hit = store.get(key);
+      if (!hit) return undefined;
+      if (Date.now() >= hit.expires) {
+        store.delete(key);
+        return undefined;
+      }
+      // LRU refresh
+      store.delete(key);
+      store.set(key, hit);
+      return hit.value;
+    },
+    set(key, value) {
+      store.delete(key);
+      store.set(key, { value, expires: Date.now() + ttlMs });
+      while (store.size > maxEntries) store.delete(store.keys().next().value);
+      return value;
+    },
+    async load(key, loader, { fresh = false } = {}) {
+      if (!fresh) {
+        const hit = this.get(key);
+        if (hit !== undefined) return hit;
+        if (pending.has(key)) return pending.get(key);
+      }
+      const req = Promise.resolve().then(loader).then((value) => {
+        this.set(key, value);
+        return value;
+      }).finally(() => {
+        if (pending.get(key) === req) pending.delete(key);
+      });
+      pending.set(key, req);
+      return req;
+    },
+    clear() {
+      store.clear();
+      pending.clear();
+    }
+  };
+}
+
+function createLimiter(maxConcurrency) {
+  let activeCount = 0;
+  const waiting = [];
+  const next = () => {
+    while (activeCount < maxConcurrency && waiting.length) {
+      const item = waiting.shift();
+      activeCount++;
+      Promise.resolve()
+        .then(item.fn)
+        .then(item.resolve, item.reject)
+        .finally(() => {
+          activeCount--;
+          next();
+        });
+    }
+  };
+  return (fn) => new Promise((resolve, reject) => {
+    waiting.push({ fn, resolve, reject });
+    next();
+  });
+}
+
+const browsePageCache = createTimedCache(48, 2 * 60 * 1000);
+const postCache = createTimedCache(40, 5 * 60 * 1000);
+const tagsCache = createTimedCache(1, 10 * 60 * 1000);
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 
-async function fetchWithRetry(url, { referer, tries = 4, timeout = 45000, binary = false } = {}) {
+async function fetchWithRetry(url, { referer, tries = 4, timeout = 45000, binary = false, priority = 'high' } = {}) {
   const siteRequest = isSiteUrl(url);
 
   // 站点页面必须走验证窗口内的 fetch：主进程 session.fetch 即使带上
   // cf_clearance 也会被 Cloudflare 403（指纹不完整），只有渲染进程能过。
   if (siteRequest && !binary) {
-    return pageFetcher.fetchHtml(url, { retries: Math.max(1, tries - 1) });
+    return pageFetcher.fetchHtml(url, { retries: Math.max(1, tries - 1), timeout, priority });
   }
 
   let lastErr;
@@ -231,8 +321,10 @@ async function fetchWithRetry(url, { referer, tries = 4, timeout = 45000, binary
       const res = await fetch(url, { ...options, dispatcher });
       clearTimeout(timer);
       if (!res.ok) {
+        const retryAfter = res.headers.get('retry-after');
         await res.body?.cancel().catch(() => {});
-        throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+        const retryAfterSec = retryAfter && /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter.trim()) : 0;
+        throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, retryAfterSec });
       }
       if (binary) return Buffer.from(await res.arrayBuffer());
       return await res.text();
@@ -250,7 +342,15 @@ async function fetchWithRetry(url, { referer, tries = 4, timeout = 45000, binary
     } finally {
       clearTimeout(timer);
     }
-    if (attempt < tries) await sleep(300 * attempt + Math.random() * 250);
+    if (attempt < tries) {
+      const rateLimited = lastErr?.status === 429 || lastErr?.status === 503;
+      const delay = lastErr?.retryAfterSec
+        ? Math.min(15000, lastErr.retryAfterSec * 1000)
+        : rateLimited
+          ? 1200 * attempt + Math.random() * 600
+          : 300 * attempt + Math.random() * 250;
+      await sleep(delay);
+    }
   }
   throw lastErr;
 }
@@ -288,31 +388,6 @@ function cleanText(s) {
     .trim();
 }
 
-const CATEGORY_MAP = {
-  'rating/sfw': 'SFW 全年龄',
-  'rating/r-15': 'R-15',
-  'rating/maniax': 'NSFW R18',
-  'rating/extreme': 'R-18G 重口',
-  requested: '点播 Requested',
-  otokonoko: '男の娘',
-  futanari: '扶她',
-  uzmr: 'UZMR',
-  raro: 'RaRo',
-  'b-bishop': 'B-bishop'
-};
-
-function categoryLabel(text, slug) {
-  const key = (slug || '').toLowerCase();
-  if (CATEGORY_MAP[key]) return CATEGORY_MAP[key];
-  const t = cleanText(text);
-  if (!t) return key;
-  if (/^NSFW/i.test(t)) return 'NSFW R18';
-  if (/^SFW/i.test(t)) return 'SFW 全年龄';
-  if (/^R-15/i.test(t)) return 'R-15';
-  if (/^R-18G/i.test(t)) return 'R-18G 重口';
-  return t;
-}
-
 function parseCards($) {
   const cards = [];
   const nodes = $('li.site-archive-post').toArray();
@@ -332,16 +407,26 @@ function parseCards($) {
     const cv = cleanText(readCredits(li));
     const cvTags = resolveActors(cv, actorTags(li, $));
 
-    const cats = [];
+    const cats = [], categoryPaths = [];
     li.find('a[rel="category tag"]').toArray().forEach((cn) => {
       const t = cleanText($(cn).text());
       if (t) cats.push(t);
+      const slug = /\/category\/(rating\/[^/?#]+)/i.exec($(cn).attr('href') || '')?.[1];
+      if (slug) categoryPaths.push(slug);
     });
 
     const time = li.find('time').first().attr('datetime') || '';
-    const tags = [];
+    const tags = [], tagTermIds = [];
     (li.attr('class') || '').split(/\s+/).forEach((cl) => {
-      if (cl.startsWith('tag-') && !/^tag-\d+$/.test(cl)) tags.push(cl.slice(4));
+      if (/^tag-\d+$/.test(cl)) tagTermIds.push(cl.slice(4));
+      else if (cl.startsWith('tag-')) tags.push(cl.slice(4));
+      else if (/^category-(sfw|r-15|maniax|extreme)$/.test(cl)) categoryPaths.push(cl.slice(9));
+    });
+    const tagKeys = new Set(tags);
+    li.find('a[href*="/tag/"]').each((_, el) => {
+      const tag = tagSource(el, $);
+      if (tag) tagKeys.add(tag.slug);
+      if (tag?.termId) tagTermIds.push(tag.termId);
     });
 
     cards.push({
@@ -354,6 +439,9 @@ function parseCards($) {
       cvTags,
       cats: [...new Set(cats)],
       tags: tags.slice(0, 8),
+      ageRating: workRating(categoryPaths.length ? categoryPaths : cats),
+      tagKeys: [...tagKeys],
+      tagTermIds: [...new Set(tagTermIds)],
       date: time
     });
   }
@@ -380,22 +468,7 @@ async function parsePost(html, url, { useCvIndex = true } = {}) {
   if (useCvIndex) await loadCvIndex().catch(() => {});
   const cvActors = resolveActors(cvText, actorTags($.root(), $), useCvIndex ? cvIndexCache : {});
 
-  // m3u8 可能出现在 <source>、<audio src> 或脚本变量里
-  let audioUrl = '';
-  const src = $('source[src*=".m3u8"]').first().attr('src');
-  if (src) audioUrl = absUrl(src, url);
-  if (!audioUrl) {
-    const audioSrc = $('audio[src*=".m3u8"]').first().attr('src');
-    if (audioSrc) audioUrl = absUrl(audioSrc, url);
-  }
-  if (!audioUrl) {
-    const m = /var\s+audioSrc\s*=\s*['"]([^'"]+\.m3u8[^'"]*)['"]/.exec(html);
-    if (m) audioUrl = absUrl(m[1], url);
-  }
-  if (!audioUrl) {
-    const m = /["'](https?:\/\/[^"']+\.m3u8[^"']*)["']/.exec(html);
-    if (m) audioUrl = m[1];
-  }
+  const media = extractMedia($, url);
 
   const cover = $('a#img_cover').attr('href') || $('video').attr('poster') || $('img').first().attr('data-src') || '';
 
@@ -407,8 +480,7 @@ async function parsePost(html, url, { useCvIndex = true } = {}) {
 
   const cats = [];
   $('a[rel="category tag"]').each((_, el) => { const t = cleanText($(el).text()); if (t && !cats.includes(t)) cats.push(t); });
-  const tags = [];
-  $('a[rel="tag"]').each((_, el) => { const t = cleanText($(el).text()); if (t && !tags.includes(t)) tags.push(t); });
+  const tags = readWorkTags($, cvActors);
 
   // 章节（播放器的 tracklist）
   const chapters = [];
@@ -440,16 +512,19 @@ async function parsePost(html, url, { useCvIndex = true } = {}) {
   return {
     id: (/japaneseasmr\.com\/(\d+)/.exec(url) || [])[1] || '',
     url,
-    title, workTitle, cv: cvText, cvList: cvActors, rj, audioUrl, cover: cover ? absUrl(cover, url) : '',
+    title, workTitle, cv: cvText, cvList: cvActors, rj, ...media, cover: cover ? absUrl(cover, url) : '',
     images: [...new Set(images)],
-    cats, tags: japaneseTags(tags, cvActors), chapters, date, desc, workDate, circle
+    cats, tags, chapters, date, desc, workDate, circle
   };
 }
 
 // ---------- 播放列表 ----------
 
-async function loadPlaylist(m3u8Url, referer) {
+async function loadPlaylist(m3u8Url, referer, depth = 0) {
+  if (depth > 4 || !mediaUrl(m3u8Url, referer)) throw new Error('播放列表地址无效');
   const text = await fetchWithRetry(m3u8Url, { referer, tries: 3 });
+  if (!/^\uFEFF?\s*#EXTM3U(?:\r?\n|$)/.test(text)) throw new Error('服务器没有返回 HLS 播放列表');
+  if (protectedPlaylist(text)) throw new Error('该媒体流受加密保护，软件未下载');
   const lines = text.split(/\r?\n/).map((l) => l.trim());
   if (lines.some((l) => l.startsWith('#EXT-X-STREAM-INF'))) {
     // master playlist：取第一个变体
@@ -458,7 +533,7 @@ async function loadPlaylist(m3u8Url, referer) {
     for (let i = idx + 1; i < lines.length; i++) {
       if (lines[i] && !lines[i].startsWith('#')) { variant = lines[i]; break; }
     }
-    if (variant) return loadPlaylist(absUrl(variant, m3u8Url), referer);
+    if (variant) return loadPlaylist(absUrl(variant, m3u8Url), referer, depth + 1);
   }
   const segments = [];
   let duration = 0;
@@ -469,12 +544,14 @@ async function loadPlaylist(m3u8Url, referer) {
       pendingDur = parseFloat(l.slice(8).split(',')[0]) || 0;
       duration += pendingDur;
     } else if (!l.startsWith('#')) {
-      segments.push({ url: absUrl(l, m3u8Url), dur: pendingDur });
+      const url = mediaUrl(l, m3u8Url);
+      if (!url) throw new Error('播放列表包含无效的分片地址');
+      segments.push({ url: url.href, dur: pendingDur });
       pendingDur = 0;
     }
   }
   if (!segments.length) throw new Error('播放列表为空，可能是站点结构变化');
-  return { segments, duration, encrypted: /#EXT-X-KEY:(?!METHOD=NONE)/.test(text) };
+  return { segments, duration };
 }
 
 // ---------- ffmpeg ----------
@@ -568,9 +645,9 @@ async function findFFmpeg() {
   return null;
 }
 
-function runFFmpeg(ffmpegPath, args, onLine) {
+function runFFmpeg(ffmpegPath, args, onLine, signal) {
   return new Promise((resolve, reject) => {
-    const p = spawn(ffmpegPath, args, { windowsHide: true });
+    const p = spawn(ffmpegPath, args, { windowsHide: true, signal });
     let err = '';
     let out = '';
     p.stdout.on('data', (d) => { out += d.toString(); if (onLine) onLine(d.toString()); });
@@ -580,9 +657,10 @@ function runFFmpeg(ffmpegPath, args, onLine) {
       if (err.length > 200000) err = err.slice(-100000);
       if (onLine) onLine(s);
     });
-    p.on('error', reject);
+    p.on('error', (error) => { if (!signal?.aborted) reject(error); });
     p.on('close', (code) => {
-      if (code === 0) resolve({ out, err });
+      if (signal?.aborted) reject(signal.reason);
+      else if (code === 0) resolve({ out, err });
       else reject(new Error(`ffmpeg 退出码 ${code}: ${err.slice(-1200)}`));
     });
   });
@@ -601,7 +679,7 @@ function humanizeError(e) {
     return '网络连接失败，请检查代理设置或稍后重试';
   }
   if (/aborted|timeout/i.test(msg)) return '请求超时，请检查网络后重试';
-  if (/HTTP 403/.test(msg)) return '资源被拒绝（403），请换代理节点或稍后重试';
+  if (/HTTP 403/.test(msg)) return '服务器拒绝了媒体请求（403）；可在浏览器打开作品页';
   if (/HTTP 404/.test(msg)) return '资源不存在（404），该作品可能已下架';
   if (/HTTP 5\d\d/.test(msg)) return '站点服务器错误，请稍后重试';
   if (/ffmpeg/i.test(msg)) return msg;
@@ -720,7 +798,6 @@ async function downloadSegments(task) {
   await fsp.mkdir(tmp, { recursive: true });
   const existingParts = new Set(await fsp.readdir(tmp));
 
-  let index = 0;
   let lastTick = Date.now();
   let lastBytes = 0;
   const startedAt = Date.now();
@@ -746,37 +823,36 @@ async function downloadSegments(task) {
     emit(task);
   }, 500);
 
-  const worker = async () => {
-    while (true) {
-      if (task.abort) return;
-      while (task.paused && !task.abort) await sleep(300);
-      if (task.abort) return;
-      const i = index++;
-      if (i >= segments.length) return;
-      const seg = segments[i];
-      const name = String(i).padStart(5, '0') + '.part';
-      const file = path.join(tmp, name);
-      if (existingParts.has(name)) {
-        const st = await fsp.stat(file);
-        if (st.size > 0) { task.done++; task.bytes += st.size; continue; }
-      }
-      let buf;
-      try {
-        buf = await fetchWithRetry(seg.url, { referer: task.info.url, binary: true, tries: 5, timeout: 60000 });
-      } catch (e) {
-        throw new Error(`分片 ${i + 1}/${segments.length} 下载失败：${e.message}`);
-      }
-      await fsp.writeFile(file, buf);
-      task.done++;
-      task.bytes += buf.length;
-    }
-  };
-
   try {
-    const workers = Array.from({ length: Math.min(concurrency, segments.length) }, worker);
-    const results = await Promise.allSettled(workers);
-    const failed = results.find((r) => r.status === 'rejected');
-    if (failed) throw failed.reason;
+    await runSegmentPool({
+      total: segments.length,
+      concurrency,
+      maxRounds: 3,
+      shouldStop: () => task.abort,
+      waitIfPaused: async () => {
+        while (task.paused && !task.abort) await sleep(300);
+      },
+      fetchSegment: async (i, round) => {
+        const seg = segments[i];
+        const name = String(i).padStart(5, '0') + '.part';
+        const file = path.join(tmp, name);
+        if (round === 0 && existingParts.has(name)) {
+          const st = await fsp.stat(file).catch(() => null);
+          if (st && st.size > 0) { task.done++; task.bytes += st.size; return; }
+        }
+        const buf = await fetchWithRetry(seg.url, {
+          referer: task.info.url,
+          binary: true,
+          tries: 3,
+          timeout: 35000
+        });
+        const partTmp = file + '.tmp';
+        await fsp.writeFile(partTmp, buf);
+        await fsp.rename(partTmp, file);
+        task.done++;
+        task.bytes += buf.length;
+      }
+    });
   } finally {
     clearInterval(ticker);
   }
@@ -790,18 +866,67 @@ async function downloadSegments(task) {
   emit(task);
 }
 
-async function mergeSegments(task) {
+async function downloadDirectMedia(task) {
+  let url = mediaUrl(task.info.audioUrl, task.info.url);
+  if (!url) throw new Error('媒体地址无效');
+  await fsp.mkdir(task.tmpDir, { recursive: true });
+  const target = path.join(task.tmpDir, 'source.media');
+  const controller = new AbortController();
+  task.mediaAbort = controller;
+  const { signal } = controller;
+  if (task.abort) controller.abort();
+  const { agent: dispatcher } = await getDispatcher();
+  let response;
+  for (let redirects = 0; ; redirects++) {
+    response = await fetch(url, { dispatcher, signal, redirect: 'manual', headers: {
+      'User-Agent': UA, Accept: 'audio/*,video/*,application/octet-stream;q=0.8,*/*;q=0.1',
+      Referer: task.info.url
+    } });
+    if (![301, 302, 303, 307, 308].includes(response.status)) break;
+    await response.body?.cancel().catch(() => {});
+    url = mediaUrl(response.headers.get('location'), url);
+    if (!url || redirects >= 4) throw new Error('媒体重定向地址无效');
+  }
+  let lastTick = Date.now(), lastBytes = 0;
+  task.total = 1;
+  task.stage = '下载网页媒体（只保存音轨）';
+  emit(task);
+  task.bytes = await saveMediaResponse(response, target, {
+    signal,
+    async waitUntilReady() {
+      while (task.paused && !signal.aborted) await sleep(200);
+    },
+    setTotal: (bytes) => { task.totalBytes = bytes; },
+    onChunk(bytes) {
+      task.bytes = bytes;
+      const now = Date.now(), elapsed = (now - lastTick) / 1000;
+      if (elapsed < 0.4) return;
+      task.speed = (bytes - lastBytes) / elapsed;
+      task.eta = task.speed && task.totalBytes ? Math.max(0, (task.totalBytes - bytes) / task.speed) : 0;
+      lastBytes = bytes;
+      lastTick = now;
+      emit(task);
+    }
+  });
+  task.done = 1;
+  task.totalBytes = task.bytes;
+  task.eta = 0;
+  return target;
+}
+
+async function mergeSegments(task, directFile = '') {
   const ffmpeg = await findFFmpeg();
   if (!ffmpeg) throw new Error('未找到 ffmpeg，请在“设置”中指定 ffmpeg.exe 路径');
   const tmp = task.tmpDir;
-  const files = (await fsp.readdir(tmp)).filter((f) => f.endsWith('.part')).sort();
-  if (!files.length) throw new Error('没有下载到任何音频分片');
-
   const listFile = path.join(tmp, 'list.txt');
-  const listBody = files
-    .map((f) => `file '${path.join(tmp, f).replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
-    .join('\n');
-  await fsp.writeFile(listFile, listBody, 'utf8');
+  if (!directFile) {
+    const files = (await fsp.readdir(tmp)).filter((f) => f.endsWith('.part')).sort();
+    if (!files.length) throw new Error('没有下载到任何音频分片');
+    const listBody = files
+      .map((f) => `file '${path.join(tmp, f).replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+      .join('\n');
+    await fsp.writeFile(listFile, listBody, 'utf8');
+  }
 
   const base = safeName(task.title || task.rj || 'audio');
   const suffix = task.format === 'mp3' ? '.mp3' : '.m4a';
@@ -817,7 +942,10 @@ async function mergeSegments(task) {
     outPath = path.join(dir, `${nameBase} (${n})${suffix}`);
     n++;
   }
-  task.pendingOutputPath = path.resolve(outPath);
+  // Direct imports are encoded to a task-specific file so a failed import can't
+  // overwrite (or remove) an existing download with the same title.
+  const writePath = directFile ? path.join(dir, `.${task.id}.partial${suffix}`) : outPath;
+  task.pendingOutputPath = path.resolve(writePath);
 
   // 临时封面
   let coverFile = '';
@@ -861,53 +989,54 @@ async function mergeSegments(task) {
   };
 
   const tryRun = async (withCover) => {
-    const args = ['-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile];
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    if (directFile) args.push('-progress', 'pipe:1', '-nostats', ...directInput(directFile));
+    else args.push('-f', 'concat', '-safe', '0', '-i', listFile);
     if (withCover) args.push('-i', coverFile);
-
-    if (task.format === 'mp3') {
-      args.push('-c:a', 'libmp3lame', '-q:a', '2');
-      if (withCover) {
-        args.push('-map', '0:a:0', '-map', '1:v:0', '-c:v', 'mjpeg', '-id3v2_version', '3',
-          '-metadata:s:v', 'title=Album cover', '-metadata:s:v', 'comment=Cover (front)');
-      } else {
-        args.push('-vn');
-      }
-    } else {
-      args.push('-c:a', 'copy');
-      if (withCover) {
-        args.push('-map', '0:a:0', '-map', '1:v:0', '-c:v', 'mjpeg', '-disposition:v:0', 'attached_pic');
-      } else {
-        args.push('-vn');
-      }
-    }
+    args.push(...audioMapping(task.format, !!directFile, withCover));
     for (const [k, v] of Object.entries(meta)) {
       if (v) args.push('-metadata', `${k}=${v}`);
     }
     if (task.format === 'mp3') args.push('-id3v2_version', '3');
     else args.push('-movflags', '+faststart');
-    args.push('-y', outPath);
+    args.push('-y', writePath);
 
-    await runFFmpeg(ffmpeg.path, args);
+    const { out } = await runFFmpeg(ffmpeg.path, args, null, task.mediaAbort?.signal);
+    if (directFile) {
+      const time = [...out.matchAll(/^out_time_us=(\d+)/gm)].at(-1)?.[1];
+      if (time) task.duration = Number(time) / 1_000_000;
+    }
   };
 
   try {
     await tryRun(!!coverFile);
   } catch (e) {
-    if (!coverFile) throw e;
+    if (!coverFile || task.abort) throw e;
     // 带封面失败时退回到纯音频
     console.warn('封面封装失败，改为纯音频输出:', e.message);
-    try { await fsp.rm(outPath, { force: true }); } catch {}
+    try { await fsp.rm(writePath, { force: true }); } catch {}
     await tryRun(false);
   }
 
-  if (!(await exists(outPath))) throw new Error('音频封装失败：输出文件未生成');
-  const st = await fsp.stat(outPath);
+  if (!(await exists(writePath))) throw new Error('音频封装失败：输出文件未生成');
+  const st = await fsp.stat(writePath);
   if (st.size < 1024) throw new Error('音频封装失败：输出文件异常');
+  if (directFile) {
+    while (true) {
+      if (task.abort) throw new Error('已取消');
+      try { await fsp.copyFile(writePath, outPath, fs.constants.COPYFILE_EXCL); break; }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        outPath = path.join(dir, `${nameBase} (${n++})${suffix}`);
+      }
+    }
+    try { await fsp.rm(writePath, { force: true }); } catch {}
+  }
 
   // m4a 用 -c:a copy 合并时，分片自带的时长表会被原样拼接，拼缝处留下异常条目，
   // 导致容器声明时长比真实音频短 1~2%（3 小时的作品能差两分钟），
   // 播放器按容器时长走、字幕按真实样本时长生成 → 字幕越播越偏。这里就地修掉。
-  if (task.format !== 'mp3') {
+  if (!directFile && task.format !== 'mp3') {
     try {
       const fix = require('./m4a-fix').fixM4aTimeline(outPath);
       if (fix.fixed) {
@@ -934,6 +1063,7 @@ async function startTask(task) {
   task.paused = false;
   emit(task);
 
+  let direct = false;
   try {
     task.stage = '解析音频地址';
     emit(task);
@@ -943,24 +1073,28 @@ async function startTask(task) {
       task.info = { ...task.info, ...(await parsePost(html, task.info.url)) };
     }
 
-    const pl = await loadPlaylist(task.info.audioUrl, task.info.url);
-    if (pl.encrypted) throw new Error('该音频为加密流，暂不支持');
-    task.segments = pl.segments;
-    task.total = pl.segments.length;
-    task.duration = pl.duration;
-
-    // 取一个分片估算平均码率 → 预估总大小
-    task.totalBytes = 0;
-    task.stage = '下载音频分片';
-    emit(task);
-
-    await downloadSegments(task);
+    if (!task.info.audioUrl) throw new Error('网页没有提供可直接读取的媒体源，请在浏览器打开作品页');
+    const kind = task.info.mediaKind || classify(task.info.audioUrl, task.info.url)?.kind;
+    direct = kind === 'file';
+    let directFile = '';
+    if (direct) directFile = await downloadDirectMedia(task);
+    else if (kind === 'hls') {
+      const pl = await loadPlaylist(task.info.audioUrl, task.info.url);
+      task.segments = pl.segments;
+      task.total = pl.segments.length;
+      task.duration = pl.duration;
+      task.totalBytes = 0;
+      task.stage = '下载音频分片';
+      emit(task);
+      await downloadSegments(task);
+    } else throw new Error('无法识别媒体格式');
+    if (task.abort) throw new Error('已取消');
 
     task.status = 'processing';
-    task.stage = '封装音频中';
+    task.stage = direct ? '提取音轨中' : '封装音频中';
     emit(task);
 
-    await mergeSegments(task);
+    await mergeSegments(task, directFile);
 
     // 清理临时文件
     try { await fsp.rm(task.tmpDir, { recursive: true, force: true }); } catch {}
@@ -986,15 +1120,20 @@ async function startTask(task) {
   } catch (e) {
     task.segments = [];
     task.status = task.abort ? 'cancelled' : 'error';
-    task.error = humanizeError(e);
+    task.error = /matches no streams|does not contain any stream/i.test(e.message)
+      ? '网页视频没有可提取的音轨' : humanizeError(e);
     task.stage = task.abort ? '已取消' : '失败';
     task.finishedAt = Date.now();
     emit(task);
     send('task:done', publicTask(task));
-    if (task.abort) {
+    if (task.abort || direct) {
       try { await fsp.rm(task.tmpDir, { recursive: true, force: true }); } catch {}
+      if (direct && task.pendingOutputPath) {
+        try { await fsp.rm(task.pendingOutputPath, { force: true }); } catch {}
+      }
     }
   } finally {
+    task.mediaAbort = null;
     task.pendingOutputPath = null;
   }
 }
@@ -1017,7 +1156,7 @@ ipcMain.handle('config:get', async () => ({ ...config, defaultDir: DEFAULTS.down
 
 function checkLibrarySender(event) {
   if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
-      event.senderFrame.url !== MAIN_PAGE_URL) {
+      !isMainPageUrl(event.senderFrame.url)) {
     throw new Error('请从软件主窗口打开本地库');
   }
 }
@@ -1030,7 +1169,7 @@ function listLocalAudio(directory = config.downloadDir) {
 
 const libraryCvCache = new Map();
 const libraryCvPending = new Map();
-let libraryCvQueue = Promise.resolve();
+const runLibraryCv = createLimiter(2);
 
 ipcMain.handle('library:list', async (event) => {
   checkLibrarySender(event);
@@ -1052,14 +1191,13 @@ ipcMain.handle('library:actors', async (event, root, relativePath) => {
   const key = `${path.join(root, relativePath)}:${stat.mtimeMs}:${stat.size}`;
   if (libraryCvCache.has(key)) return libraryCvCache.get(key);
   if (libraryCvPending.has(key)) return libraryCvPending.get(key);
-  // Serialize local probes only; a slow index lookup must not block cover extraction.
-  const artist = libraryCvQueue.then(async () => readArtist((await findFFmpeg())?.path, file));
-  libraryCvQueue = artist.catch(() => '');
+  // Limit concurrent local probes without blocking cover extraction or foreground browsing.
+  const artist = runLibraryCv(async () => readArtist((await findFFmpeg())?.path, file));
   const result = artist.then(value => libraryCredits(path.parse(file).name, value, async () => {
     await loadCvIndex();
     return cvIndexCache;
   }, async rj => {
-    const html = await fetchWithRetry(`${SITE}/search/${rj}/`, { referer: SITE + '/', tries: 1, timeout: 10000 });
+    const html = await fetchWithRetry(`${SITE}/search/${rj}/`, { referer: SITE + '/', tries: 1, timeout: 10000, priority: 'low' });
     return parseCards(loadHtml(html)).find(card => card.rj === rj);
   })).then(actors => {
     if (actors.length) libraryCvCache.set(key, actors);
@@ -1097,7 +1235,8 @@ ipcMain.handle('library:open', async (event, root, relativePath, action) => {
 });
 
 const localCoverCache = new Map();
-let coverQueue = Promise.resolve();
+const localCoverPending = new Map();
+const runLocalCover = createLimiter(3);
 
 function extractCover(ffmpeg, file, embedded) {
   return new Promise((resolve) => {
@@ -1119,8 +1258,14 @@ ipcMain.handle('library:cover', async (event, root, relativePath) => {
   const file = await resolveLocalAudio(root, relativePath);
   const stat = await fsp.stat(file);
   const key = file + ':' + stat.mtimeMs + ':' + stat.size;
-  if (localCoverCache.has(key)) return localCoverCache.get(key);
-  const result = coverQueue.then(async () => {
+  if (localCoverCache.has(key)) {
+    const hit = localCoverCache.get(key);
+    localCoverCache.delete(key);
+    localCoverCache.set(key, hit);
+    return hit;
+  }
+  if (localCoverPending.has(key)) return localCoverPending.get(key);
+  const result = runLocalCover(async () => {
     if (localCoverCache.has(key)) return localCoverCache.get(key);
     const ffmpeg = await findFFmpeg();
     if (!ffmpeg) return '';
@@ -1137,11 +1282,14 @@ ipcMain.handle('library:cover', async (event, root, relativePath) => {
         if (cover) break;
       }
     }
-    if (cover) localCoverCache.set(key, cover);
-    if (localCoverCache.size > 64) localCoverCache.delete(localCoverCache.keys().next().value);
+    if (cover) {
+      localCoverCache.delete(key);
+      localCoverCache.set(key, cover);
+    }
+    if (localCoverCache.size > 240) localCoverCache.delete(localCoverCache.keys().next().value);
     return cover;
-  });
-  coverQueue = result.catch(() => {});
+  }).finally(() => localCoverPending.delete(key));
+  localCoverPending.set(key, result);
   return result;
 });
 
@@ -1202,7 +1350,7 @@ function parseCategories($) {
     const slug = m[1].replace(/\/$/, '');
     if (seen.has(slug)) return;
     seen.add(slug);
-    out.push({ slug, label: categoryLabel(text, slug), raw: text, url: SITE + '/category/' + slug + '/' });
+    out.push({ slug, label: text, raw: text, url: SITE + '/category/' + slug + '/' });
   });
   const order = ['rating/sfw', 'rating/r-15', 'rating/maniax', 'rating/extreme', 'requested', 'otokonoko', 'futanari'];
   out.sort((a, b) => {
@@ -1214,23 +1362,23 @@ function parseCategories($) {
 
 ipcMain.handle('site:categories', async () => parseCategories(await loadHomeDocument()));
 
-ipcMain.handle('site:tags', async () => {
-  const html = await fetchWithRetry(SITE + '/tags/', { referer: SITE + '/' });
-  const $ = loadHtml(html);
-  const seen = new Set();
-  const out = [];
-  $('a[href*="japaneseasmr.com/tag/"]').each((_, el) => {
-    const href = $(el).attr('href') || '';
-    const text = cleanText($(el).text());
-    if (!text || text.length > 40) return;
-    const m = /japaneseasmr\.com\/tag\/([^"?#]+)/.exec(href);
-    if (!m || seen.has(m[1])) return;
-    seen.add(m[1]);
-    // 过滤纯年份
-    if (/^20\d\d$/.test(text)) return;
-    out.push({ slug: m[1], label: text, url: SITE + '/tag/' + m[1] + '/' });
-  });
-  return out;
+ipcMain.handle('site:tags', async (_e, { refresh = false } = {}) => {
+  return tagsCache.load('tags', async () => {
+    const html = await fetchWithRetry(SITE + '/tags/', { referer: SITE + '/' });
+    const $ = loadHtml(html);
+    const actorSlugs = new Set([...(cvIndexCache.map?.keys() || [])].map(decodeTagSlug));
+    const seen = new Set();
+    const out = [];
+    $('a[href*="/tag/"]').each((_, el) => {
+      const text = cleanText($(el).text());
+      if (!text) return;
+      const source = tagSource(el, $);
+      if (!source || seen.has(source.slug) || actorSlugs.has(decodeTagSlug(source.slug))) return;
+      seen.add(source.slug);
+      out.push({ ...source, label: text, url: SITE + '/tag/' + source.slug + '/' });
+    });
+    return out;
+  }, { fresh: !!refresh });
 });
 
 /* ---------------- 声优（CV） ---------------- */
@@ -1258,23 +1406,7 @@ async function loadCvIndex() {
 async function fetchCvIndex() {
   const html = await fetchWithRetry(SITE + '/cv/', { referer: SITE + '/' });
   const $ = loadHtml(html);
-  const map = new Map();
-
-  // /cv/ 页把声优放在 tab 面板里，优先只取面板内的链接，避免混进侧栏的分类/标签
-  const scopes = $('.ui-tabs-panel').length ? $('.ui-tabs-panel') : $('.site-column-content').length ? $('.site-column-content') : $.root();
-
-  scopes.find('a[href*="japaneseasmr.com/tag/"]').each((_, el) => {
-    const href = $(el).attr('href') || '';
-    const text = cleanText($(el).text());
-    if (!text) return;
-    const m = /japaneseasmr\.com\/tag\/([^"?#]+)/.exec(href);
-    if (!m) return;
-    const slug = m[1].replace(/\/+$/, '');
-    // 过滤分页残片（/tag/2494/ 这种纯数字）和空名
-    if (/^\d+$/.test(slug) || text === '?' || text === '（空）') return;
-    if (map.has(slug)) return;
-    map.set(slug, parseCvLabel(text));
-  });
+  const map = readCvDirectory($);
 
   // 建反查表：日文名 / 罗马音 / @handle 都能查到
   const byName = new Map();
@@ -1300,7 +1432,7 @@ async function probeCvTag(name) {
   try {
     // 日文名直接当 slug 用（站点 tag 常用日文原名）
     const slug = encodeURIComponent(clean);
-    const html = await fetchWithRetry(`${SITE}/tag/${slug}/`, { referer: SITE + '/', tries: 2, timeout: 20000 });
+    const html = await fetchWithRetry(`${SITE}/tag/${slug}/`, { referer: SITE + '/', tries: 2, timeout: 20000, priority: 'low' });
     // 必须是真实的 tag 页（有作品列表，或标题写着 Tag: xxx）
     const $t = loadHtml(html);
     const h1 = cleanText($t('h1').first().text());
@@ -1366,6 +1498,38 @@ ipcMain.handle('site:cvList', async () => {
   return list;
 });
 
+let cvRatingIndex;
+function getCvRatingIndex() {
+  if (cvRatingIndex) return cvRatingIndex;
+  const filename = path.join(app.getPath('userData'), 'cv-work-ratings.json');
+  let saved;
+  try { saved = JSON.parse(fs.readFileSync(filename, 'utf8')); } catch {}
+  cvRatingIndex = createRatingIndex({
+    saved,
+    read: async (slug, page) => {
+      const base = `${SITE}/category/rating/${slug}/`;
+      const url = base + (page > 1 ? `page/${page}/` : '');
+      const $ = loadHtml(await fetchWithRetry(url, { referer: SITE + '/', tries: 2, priority: 'low' }));
+      return { cards: parseCards($), maxPage: archiveMaxPage($, base, page) };
+    },
+    save: async (value) => {
+      const temp = `${filename}.${process.pid}.tmp`;
+      await fsp.writeFile(temp, JSON.stringify(value), 'utf8');
+      await fsp.rename(temp, filename);
+    },
+  });
+  return cvRatingIndex;
+}
+
+ipcMain.handle('site:cvRatings', async (_e, action = 'read', age) => {
+  const index = getCvRatingIndex();
+  if (action === 'read') return index.all();
+  if (!Object.hasOwn(cvRatingArchives, age)) throw new Error('未知的作品分级');
+  if (action === 'advance') return index.advance(age, await loadCvIndex());
+  if (action === 'reset') return index.reset(age);
+  throw new Error('未知的索引操作');
+});
+
 ipcMain.handle('site:cvInfo', async (_e, slug) => {
   const map = await loadCvIndex();
   const hit = map.get(slug);
@@ -1381,7 +1545,7 @@ ipcMain.handle('site:cvInfo', async (_e, slug) => {
   }
 });
 
-ipcMain.handle('site:browse', async (_e, { kind = 'home', slug = '', tag = '', query = '', page = 1, deferActors = false, includeCategories = false } = {}) => {
+ipcMain.handle('site:browse', async (_e, { kind = 'home', slug = '', tag = '', query = '', page = 1, deferActors = false, includeCategories = false, archiveOnly = false, sourcePages = false, refresh = false } = {}) => {
   const workPage = require('./work-pages');
   const requested = Math.max(1, parseInt(page, 10) || 1);
   let base;
@@ -1399,19 +1563,29 @@ ipcMain.handle('site:browse', async (_e, { kind = 'home', slug = '', tag = '', q
   } else {
     base = SITE + '/';
   }
-  const browsing = workPage(requested, async (p) => {
+  const rawArchive = archiveOnly && sourcePages && (kind === 'cv' || kind === 'tag');
+  const read = async (p) => {
     const url = base + (p > 1 ? `page/${p}/` : '');
-    const $ = url === SITE + '/' ? await loadHomeDocument()
-      : loadHtml(await fetchWithRetry(url, { referer: SITE + '/' }));
-    const result = { url, cards: parseCards($), ...parsePagination($, url) };
-    if (includeCategories && url === SITE + '/') result.categories = parseCategories($);
+    const cached = await browsePageCache.load(url, async () => {
+      const $ = url === SITE + '/' ? await loadHomeDocument()
+        : loadHtml(await fetchWithRetry(url, { referer: SITE + '/', ...(rawArchive ? { timeout: 20_000 } : {}) }));
+      const result = { url, cards: parseCards($), ...parsePagination($, url) };
+      if (url === SITE + '/') result.categories = parseCategories($);
+      return result;
+    }, { fresh: !!refresh });
+    const result = {
+      ...cached,
+      cards: cached.cards.map((card) => ({ ...card }))
+    };
+    if (!includeCategories) delete result.categories;
     return result;
-  });
+  };
+  const browsing = rawArchive ? read(requested) : workPage(requested, read);
   // Start the index alongside the list, never hold the page for a slow lookup.
   if (deferActors) void loadCvIndex().catch(() => {});
   const data = await browsing;
   const { cards, url } = data;
-  if (deferActors) {
+  if (archiveOnly || deferActors) {
     for (const card of cards) {
       if (card.cv) card.cvList = indexedActors(card);
     }
@@ -1421,7 +1595,7 @@ ipcMain.handle('site:browse', async (_e, { kind = 'home', slug = '', tag = '', q
   }
 
   // 声优页额外把标题里的声优信息解析出来，方便界面展示
-  if (kind === 'cv' && tag) {
+  if (kind === 'cv' && tag && !rawArchive) {
     const map = await loadCvIndex().catch(() => new Map());
     const plain = (() => { try { return decodeURIComponent(tag); } catch { return tag; } })();
     const hit = map.get(tag) || map.get(plain);
@@ -1432,10 +1606,11 @@ ipcMain.handle('site:browse', async (_e, { kind = 'home', slug = '', tag = '', q
   return { ...data, url };
 });
 
-ipcMain.handle('site:post', async (_e, url) => {
-  const html = await fetchWithRetry(url, { referer: SITE + '/' });
-  const post = await parsePost(html, url);
-  return post;
+ipcMain.handle('site:post', async (_e, url, { refresh = false } = {}) => {
+  return postCache.load(url, async () => {
+    const html = await fetchWithRetry(url, { referer: SITE + '/' });
+    return parsePost(html, url);
+  }, { fresh: !!refresh });
 });
 
 ipcMain.handle('net:image', async (_e, url, referer) => {
@@ -1498,6 +1673,7 @@ ipcMain.handle('task:cancel', async (_e, id) => {
   const t = tasks.get(id);
   if (!t) return null;
   t.abort = true;
+  t.mediaAbort?.abort();
   t.paused = false;
   emit(t);
   return publicTask(t);
@@ -1515,7 +1691,15 @@ ipcMain.handle('task:retry', async (_e, id) => {
   t.abort = false;
   t.paused = false;
   t.segments = [];
-  try { await fsp.rm(t.tmpDir, { recursive: true, force: true }); } catch {}
+  // 保留已落盘的 .part 分片实现真正断点续传，仅清理残余 .tmp 和直链临时文件
+  try {
+    const files = await fsp.readdir(t.tmpDir).catch(() => []);
+    for (const f of files) {
+      if (f.endsWith('.tmp') || f === 'source.media' || f === 'list.txt') {
+        await fsp.rm(path.join(t.tmpDir, f), { force: true }).catch(() => {});
+      }
+    }
+  } catch {}
   emit(t);
   queueTask(t);
   return publicTask(t);
@@ -1524,7 +1708,10 @@ ipcMain.handle('task:retry', async (_e, id) => {
 ipcMain.handle('task:remove', async (_e, id) => {
   const t = tasks.get(id);
   if (!t) return false;
-  if (['running', 'processing'].includes(t.status)) t.abort = true;
+  if (['running', 'processing', 'paused'].includes(t.status)) {
+    t.abort = true;
+    t.mediaAbort?.abort();
+  }
   tasks.delete(id);
   send('task:removed', id);
   return true;
@@ -1585,6 +1772,7 @@ ipcMain.handle('site:reset', async (event) => {
   if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
     throw new Error('请从软件主窗口重置站点会话');
   }
+  resetDispatcher();
   pageFetcher.invalidate();
   try { await getSiteSession(); } catch { /* ignore */ }
   if (siteSession) {
